@@ -82,14 +82,14 @@ export function ModelHub({ overview }: { overview: Overview }) {
       {action.error && <FieldError>{action.error}</FieldError>}
       {editing && (
         <div className="rise">
-          <ModelHubForm action={saving} saved={hub ? "Saved. Running answers finish, and the next requests use it." : savedToast} onDone={() => setEditing(false)} />
+          <ModelHubForm action={saving} current={hub?.url} onDone={() => setEditing(false)} />
         </div>
       )}
     </Section>
   );
 }
 
-function ModelHubForm({ action, saved, onDone }: { action: ReturnType<typeof useAction>; saved: string; onDone: () => void }) {
+function ModelHubForm({ action, current, onDone }: { action: ReturnType<typeof useAction>; current?: string; onDone: () => void }) {
   const [url, setUrl] = useState("");
   const [key, setKey] = useState("");
   return (
@@ -97,9 +97,11 @@ function ModelHubForm({ action, saved, onDone }: { action: ReturnType<typeof use
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(() => api("/model-hub", { method: "PUT", body: { url: url.trim(), key } })).then((ok) => {
-          if (!ok) return;
-          toast.success(saved);
+        void action.run(async () => {
+          const saved = await api<{ url: string }>("/model-hub", { method: "PUT", body: { url: url.trim(), key } });
+          if (!current) toast.success(savedToast);
+          else if (saved.url === current) toast.success("Saved. Running answers finish, and the next requests use the new key.");
+          else toast.success("Saved. Running answers can finish. VMs switch to the new address when idle. Until then, new requests to the old address fail.");
           onDone();
         });
       }}

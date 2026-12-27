@@ -3,7 +3,8 @@ import { maxUploadBytes } from "./attachments.ts";
 import { previewTunnelPath } from "./preview.ts";
 import type { Box } from "../providers/types.ts";
 import type { Backend } from "../vm/backend.ts";
-import { bundleChunkBytes, bundleType, isBundleUpload, maxOpenRequests, peerProgram, peerRequestBytes } from "../vm/peer-agent.ts";
+import { sleep } from "../runtime.ts";
+import { bundleChunkBytes, bundleType, isBundleUpload, maxModelBytesPerVm, maxOpenRequests, peerProgram, peerRequestBytes } from "../vm/peer-agent.ts";
 import { runProgram } from "../vm/runtime.ts";
 
 interface Reply {
@@ -38,7 +39,7 @@ export class OpenBytes {
   private held = 0;
 
   take(bytes: number) {
-    if (this.held + bytes > 64 * 1024 * 1024) return false;
+    if (this.held + bytes > maxModelBytesPerVm) return false;
     this.held += bytes;
     return true;
   }
@@ -47,6 +48,10 @@ export class OpenBytes {
     this.held -= bytes;
   }
 }
+
+const frameBytes = 64 * 1024;
+const responseHighWaterMark = 1024 * 1024;
+const maxSendBufferBytes = 32 * 1024 * 1024;
 
 const unavailable = () => new Error("The private VM channel is unavailable.");
 
@@ -79,10 +84,21 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
     if (signal.aborted) return;
     try {
       const bytes = Buffer.from(JSON.stringify(value) + "\n");
-      if (socket.bufferedAmount + bytes.length > 32 * 1024 * 1024) return close();
-      for (let i = 0; i < bytes.length; i += 65536) socket.send(bytes.subarray(i, i + 65536));
+      if (socket.bufferedAmount + bytes.length > maxSendBufferBytes) return close();
+      for (let i = 0; i < bytes.length; i += frameBytes) socket.send(bytes.subarray(i, i + frameBytes));
     } catch {
       close();
+    }
+  }
+  async function sendData(id: number, data: Uint8Array, cancelled: AbortSignal) {
+    for (let i = 0; i < data.length; i += frameBytes) {
+      cancelled.throwIfAborted();
+      // A WebSocket does not tell when it drained.
+      while (socket.bufferedAmount > responseHighWaterMark) {
+        await sleep(10);
+        cancelled.throwIfAborted();
+      }
+      send({ id, data: Buffer.from(data.subarray(i, i + frameBytes)).toString("base64") });
     }
   }
   const timer = setInterval(() => {
@@ -145,7 +161,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
       });
       const result = await source.receive(request);
       send({ id, status: result.status, headers: Object.fromEntries(result.headers) });
-      if (result.body) for await (const data of result.body) send({ id, data: Buffer.from(data).toString("base64") });
+      if (result.body) for await (const data of result.body) await sendData(id, data, controller.signal);
       send({ id, end: true });
     } catch {
       send({ id, failed: true });

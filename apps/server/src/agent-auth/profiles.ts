@@ -328,12 +328,18 @@ export class AgentAuth {
     const run = async () => {
       const current = this.codexInUse();
       if (!current || current.profile.error || !this.due(current.file)) return;
+      const profileIfSameSignIn = () => {
+        const profile = this.find(current.profile.id);
+        if (profile?.method !== "chatgpt" || codexSignIn(profile) !== codexSignIn(current.profile)) return undefined;
+        return this.codexAuth(profile.id)?.tokens.refresh_token === current.file.tokens.refresh_token ? profile : undefined;
+      };
       try {
         const fresh = await refreshCodexAuth(current.file);
-        this.writeCodex(current.profile.id, fresh);
+        if (profileIfSameSignIn()) this.writeCodex(current.profile.id, fresh);
       } catch (error) {
-        if (error instanceof SignInExpired) {
-          this.save({ ...current.profile, error: error.message });
+        const profile = error instanceof SignInExpired && profileIfSameSignIn();
+        if (profile) {
+          this.save({ ...profile, error: error.message });
           this.onChange();
         }
         // A failed refresh leaves the current tokens, which still work until they expire.

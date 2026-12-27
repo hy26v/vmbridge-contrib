@@ -34,7 +34,7 @@ function withoutKey(text: string, key: string) {
   return plain.replaceAll(JSON.stringify(key).slice(1, -1), "[hidden]").replaceAll(key, "[hidden]");
 }
 
-const disconnected = "CLIProxyAPI was disconnected from VM Bridge. Start the agent again.";
+const disconnected = "CLIProxyAPI was disconnected or replaced in VM Bridge. Start the agent again.";
 const refuse = (status: number, message: string) => Response.json(modelError(message), { status });
 export const modelDisconnected = (status: 403 | 410) => refuse(status, disconnected);
 
@@ -62,10 +62,10 @@ export class ModelHub {
     return saved ? { url: saved.url } : null;
   }
 
-  /** Replacing a hub keeps its connection. Disconnecting invalidates even requests still uploading on a VM. */
+  /** A new key for the same address keeps it. Another address or a disconnect invalidates even requests still uploading on a VM. */
   connection() {
     const saved = this.saved();
-    // Older connections used the VM id alone. Keep those agents working until the first disconnect.
+    // Older connections used the VM id alone. Keep those agents working until it changes.
     return saved && (saved.connection ?? "");
   }
 
@@ -80,7 +80,8 @@ export class ModelHub {
     const list = response.status === 200 ? ((await response.json().catch(() => null)) as { data?: unknown } | null) : null;
     if (!Array.isArray(list?.data)) throw new InvalidSignIn(`${parsed.host} did not answer with a list of models.`);
     if (change !== this.changes) throw new InvalidSignIn("CLIProxyAPI was connected or disconnected again meanwhile, so this address was not saved.");
-    this.secrets.set(secretName, JSON.stringify({ url, key, connection: this.connection() ?? crypto.randomUUID() } satisfies SavedHub));
+    const connection = this.info()?.url === url ? this.connection() : undefined;
+    this.secrets.set(secretName, JSON.stringify({ url, key, connection: connection ?? crypto.randomUUID() } satisfies SavedHub));
     this.onChange();
   }
 

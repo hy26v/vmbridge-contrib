@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 /** Answers every request with `answer`, and records what was asked. */
-function fakeFetch(answer: (url: string, init?: RequestInit) => Response) {
+function fakeFetch(answer: (url: string, init?: RequestInit) => Response | Promise<Response>) {
   const calls: { url: string; init?: RequestInit }[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -210,6 +210,62 @@ describe("Codex sign-in", () => {
     const saved = await auth.vmSecrets();
     expect(JSON.parse(saved.codexAuthJson!).tokens.account_id).toBe("second");
     expect(saved.codexSignIn).toBe((await auth.vmSecrets()).codexSignIn!);
+  });
+
+  test.each([
+    ["renews", "new-sign-in", () => Response.json(codexFile("acct-1", "renewed-old", 10 * day).tokens)],
+    ["has expired", "new-sign-in", () => new Response("{}", { status: 401 })],
+    ["has expired with the same refresh token", "refresh-1", () => new Response("{}", { status: 401 })],
+  ])("signing in again during a refresh keeps the new sign-in when the old one %s", async (_name, token, answer) => {
+    const { db, auth } = setup();
+    await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
+    const asked = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<Response>();
+    fakeFetch(() => {
+      asked.resolve();
+      return held.promise;
+    });
+    const refreshing = auth.vmSecrets();
+    await asked.promise;
+
+    await signInCodex(auth, codexFile("acct-1", token, 10 * day));
+    held.resolve(answer());
+    await refreshing;
+    expect(auth.list()).toMatchObject([{ id: "codex-chatgpt-account", error: null, inUse: true }]);
+    expect(bridgeRefreshToken(db)).toBe(token);
+  });
+
+  test("a refresh that ends after its account was deselected, renamed or removed keeps those changes", async () => {
+    const { db, auth } = setup();
+    const refreshing = async (change: () => unknown, answer: () => Response) => {
+      fakeFetch(() => (change(), answer()));
+      await auth.vmSecrets();
+    };
+    const id = "codex-chatgpt-account";
+    await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
+    await signInCodex(auth, codexFile("acct-2", "other", 10 * day));
+    const other = auth.list().find((profile) => profile.id !== id)!;
+    // OpenAI retired the old refresh token, so the new one is kept though another account is in use now.
+    await refreshing(() => auth.use(other.id), () => Response.json(codexFile("acct-1", "refresh-2", day).tokens));
+    expect(bridgeRefreshToken(db)).toBe("refresh-2");
+    expect(auth.list().map((profile) => [profile.id, profile.inUse]).toSorted()).toEqual([[id, false], [other.id, true]]);
+
+    auth.use(id);
+    const expired = () => new Response("{}", { status: 401 });
+    const rename = () => {
+      const context = `auths/${id}/profile.json`;
+      const profile = JSON.parse(testEncryption.open(stored(db, id).profile, context)) as object;
+      db.run("UPDATE agent_profiles SET profile = ? WHERE id = ?", testEncryption.seal(JSON.stringify({ ...profile, name: "Work" }), context), id);
+    };
+    await refreshing(rename, expired);
+    expect(auth.list().find((profile) => profile.id === id)).toMatchObject({ name: "Work", error: expect.stringContaining("Sign in again") });
+
+    for (const answer of [expired, () => Response.json(codexFile("acct-1", "late", 10 * day).tokens)]) {
+      await signInCodex(auth, codexFile("acct-1", "refresh-3", day));
+      auth.use(id);
+      await refreshing(() => auth.remove(id), answer);
+      expect(auth.list().map((profile) => profile.id)).toEqual([other.id]);
+    }
   });
 
   test("device sign-in saves a Codex auth.json", async () => {

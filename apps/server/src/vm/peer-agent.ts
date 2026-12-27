@@ -3,6 +3,7 @@ import { quote, root, t3Port } from "./runtime.ts";
 
 export const bundleUpload = /^\/api\/attachments\/upload\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/;
 export const peerRequestBytes = 16 * 1024 * 1024;
+export const maxModelBytesPerVm = 64 * 1024 * 1024;
 /** Each link has this limit. On the shared VM tunnel, model requests and MCP calls each get their own limit. */
 export const maxOpenRequests = 64;
 export const bundleChunkBytes = 1024 * 1024;
@@ -43,6 +44,7 @@ const limit = ${peerRequestBytes};
 const isUpload = (method, path, type) => method === "POST" && ${bundleUpload}.test(path) && type === "${bundleType}";
 const pending = new Map();
 const pendingModels = new Map();
+let modelBytes = 0;
 const exit = () => process.exit(0);
 const startup = setTimeout(exit, 30000);
 let next = 0;
@@ -64,7 +66,8 @@ const server = net.createServer(socket => {
         !/^\/(?![\/\\])/.test(req.url) || !["GET", "POST", "DELETE"].includes(req.method)) return res.writeHead(403).end();
     // As VM Bridge will read the path, so no other one gets its headers through.
     const models = new URL(req.url, "http://" + host).pathname.startsWith("${modelsPath}/");
-    const requests = separateModels && models ? pendingModels : pending;
+    const budgeted = separateModels && models;
+    const requests = budgeted ? pendingModels : pending;
     if (requests.size >= ${maxOpenRequests}) return res.writeHead(403).end();
     const upload = isUpload(req.method, req.url, req.headers["content-type"]);
     const max = upload ? ${maxUploadBytes} : limit;
@@ -86,16 +89,36 @@ const server = net.createServer(socket => {
     if (upload) send({ ...start, upload: true });
     const chunks = [];
     let size = 0;
-    for await (const chunk of req) {
-      if (!requests.has(id)) return;
-      size += chunk.length;
-      if (size > max) return tooLarge();
-      if (!upload) chunks.push(chunk);
-      else if (!send({ id, chunk: chunk.toString("base64") })) await drained();
+    let refused = false;
+    const release = () => {
+      if (budgeted) modelBytes -= size;
+      size = 0;
+    };
+    try {
+      for await (const chunk of req) {
+        // Leaving the loop closes the connection, which can lose the answer while the agent still sends.
+        if (refused) continue;
+        if (!requests.has(id)) return;
+        if (budgeted && modelBytes + chunk.length > ${maxModelBytesPerVm}) {
+          refused = true;
+          chunks.length = 0;
+          release();
+          res.writeHead(429).end();
+          continue;
+        }
+        size += chunk.length;
+        if (budgeted) modelBytes += chunk.length;
+        if (size > max) return tooLarge();
+        if (!upload) chunks.push(chunk);
+        else if (!send({ id, chunk: chunk.toString("base64") })) await drained();
+      }
+      if (refused) return;
+      // One large request at a time on a slow connection: together they would fill the socket, which ends every stream.
+      while (!upload && socket.writableLength > limit / 4) await drained();
+      if (requests.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
+    } finally {
+      release();
     }
-    // One large request at a time on a slow connection: together they would fill the socket, which ends every stream.
-    while (!upload && socket.writableLength > limit / 4) await drained();
-    if (requests.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
   }
   async function forward(message) {
     const { id, method, path, body } = message;
