@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { connect, type Socket } from "node:net";
+import { request } from "node:http";
+import { connect, createServer, type Socket } from "node:net";
 import { expect, test } from "bun:test";
 import { providerIds } from "@vmbridge/contracts";
 import { hashToken } from "../src/auth/tokens.ts";
@@ -12,14 +13,15 @@ import { destination } from "../src/gateway/peer-target.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { McpProxy } from "../src/mcp/proxy.ts";
 import { McpServers } from "../src/mcp/servers.ts";
-import { McpTunnels } from "../src/mcp/tunnels.ts";
+import { ModelHub } from "../src/models/hub.ts";
 import { providers } from "../src/providers/index.ts";
 import type { Box } from "../src/providers/types.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { Backend } from "../src/vm/backend.ts";
-import { descriptor, targetOrigin } from "../src/vm/peer-agent.ts";
+import { descriptor, peerProgram, targetOrigin } from "../src/vm/peer-agent.ts";
+import { VmTunnels } from "../src/vm-tunnels.ts";
 import { testEncryption } from "./key.ts";
 
 // Run the real helper on loopback. Daytona supplies stdin through a temporary file.
@@ -39,6 +41,8 @@ function sandbox(provider: string, origin: string) {
 // T3's tunnel connects to a loopback port before upgrading, then copies raw TCP bytes.
 function preview() {
   const calls: { path: string; authorization: string | null; cookie: string | null; daytona: string | null }[] = [];
+  /** Each tunnel's end at the VM, to hold back what the VM sends as a slow connection does. */
+  const pumps = new Set<Socket>();
   const server = Bun.serve<Socket>({
     hostname: "127.0.0.1", port: 0,
     async fetch(request, server) {
@@ -52,6 +56,7 @@ function preview() {
       if (url.pathname !== "/api/preview/tunnel" || url.searchParams.get("wsTicket") !== "media-only") return new Response(null, { status: 403 });
       const tcp = connect(Number(url.searchParams.get("port")), "127.0.0.1");
       await new Promise<void>((resolve, reject) => tcp.once("connect", resolve).once("error", reject));
+      pumps.add(tcp);
       if (!server.upgrade(request, { data: tcp })) tcp.destroy();
     },
     websocket: {
@@ -71,10 +76,10 @@ function preview() {
   const url = server.url.origin + "/?preview=provider-query";
   const source = new Backend("daytona", { url, headers: { "X-Daytona-Preview-Token": "daytona-secret" } }, "src-admin", openSocket, "daytona");
   const target = new Backend("superserve", { url, headers: { Authorization: "Bearer provider", Cookie: "proxy=cookie" } }, "dst-admin", openSocket, "superserve");
-  return { calls, server, source, target };
+  return { calls, pumps, server, source, target };
 }
 
-function setup(origin: string) {
+function setup(origin: string, localPort?: number) {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   const settings = new Settings(db);
@@ -83,7 +88,7 @@ function setup(origin: string) {
     store.updateVm(id, { sandboxId: id });
     store.saveSnapshot(id, "config", { environment: { environmentId: id } });
   }
-  const { calls, server, source, target } = preview();
+  const { calls, pumps, server, source, target } = preview();
   const fleet = Object.assign(new EventEmitter(), {
     driver: () => ({}),
     box: (id: string) => sandbox(id, origin),
@@ -91,9 +96,9 @@ function setup(origin: string) {
     ensure: async (id: string) => id === "daytona" ? source : target,
   }) as unknown as Fleet;
   const hub = new Hub(store, settings, fleet, { record() {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
-  const routes = new PrivatePeers(hub, async () => undefined);
+  const routes = new PrivatePeers(hub, async () => localPort);
   return {
-    hub, routes, calls, settings,
+    hub, routes, calls, pumps, settings,
     [Symbol.dispose]() { routes.close(); hub.close(); db.close(); void server.stop(true); },
   };
 }
@@ -407,8 +412,9 @@ test("an agent on a VM reaches MCP servers through VM Bridge, and only with its 
   const { fleet } = t.hub;
   const connected = ["daytona"];
   Object.assign(fleet, { connected: () => connected });
-  const servers = new McpServers(new Secrets(t.hub.store.db, testEncryption));
-  const tunnels = new McpTunnels(fleet, servers, new McpProxy(servers), t.hub.store);
+  const secrets = new Secrets(t.hub.store.db, testEncryption);
+  const servers = new McpServers(secrets);
+  const tunnels = new VmTunnels(fleet, servers, new McpProxy(servers), new ModelHub(secrets), t.hub.store);
   servers.onChange = () => tunnels.sync();
   try {
     servers.add("work", { type: "http", url: upstream.url.href, headers: { Authorization: "Bearer service-key" } });
@@ -450,3 +456,443 @@ test("an agent on a VM reaches MCP servers through VM Bridge, and only with its 
     tunnels.close();
   }
 });
+
+/** A provider's own SSH forwarding a VM's port. */
+const reverse = async (_sandboxId: string, port: number, local: number) => {
+  const forward = createServer((socket) => {
+    const inner = connect(local, "127.0.0.1");
+    socket.pipe(inner).pipe(socket);
+    socket.on("error", () => inner.destroy()).on("close", () => inner.destroy());
+    inner.on("error", () => socket.destroy()).on("close", () => socket.destroy());
+  }).listen(port, "127.0.0.1");
+  return () => void forward.close();
+};
+
+/** The daytona VM with an MCP server, which keeps its tunnel open, and `address` as its model hub. */
+async function modelVm(transport: string, address: string) {
+  const t = setup("http://127.0.0.1:1");
+  const { fleet, store } = t.hub;
+  Object.assign(fleet, { connected: () => ["daytona"], driver: () => (transport === "SSH" ? { reverse } : {}) });
+  const secrets = new Secrets(store.db, testEncryption);
+  const servers = new McpServers(secrets);
+  const models = new ModelHub(secrets);
+  const tunnels = new VmTunnels(fleet, servers, new McpProxy(servers), models, store);
+  models.onChange = servers.onChange = () => tunnels.sync();
+  servers.add("work", { type: "http", url: `${address}/mcp`, headers: {} });
+  await models.connect(address, "hub-key");
+  const { anthropicBaseUrl: base, anthropicAuthToken: token } = tunnels.modelSecrets(store.vm("daytona")!)!;
+  await reachable(base!, true);
+  const mcp = tunnels.entries("daytona")[0]!;
+  return {
+    t, models, base: base!, token: token!,
+    post: (path: string, init: RequestInit = {}) => fetch(base + path, { method: "POST", body: "{}", ...init, headers: { authorization: `Bearer ${token}`, ...init.headers } }),
+    askMcp: (params?: object) => fetch(mcp.url, { method: "POST", headers: { authorization: `Bearer ${mcp.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params }) }),
+    async [Symbol.asyncDispose]() {
+      await tunnels.close();
+      await reachable(base!, false);
+      t[Symbol.dispose]();
+    },
+  };
+}
+
+// The port on the VM is the real helper's over T3, and VM Bridge's own server where the provider forwards one over SSH.
+test.each(["T3", "SSH"])("Claude and Codex on a VM reach the model hub over %s, and only with that VM's token", async (transport) => {
+  const asked: { url: string; headers: Headers; body: string }[] = [];
+  const more = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      asked.push({ url: url.pathname + url.search, headers: request.headers, body: await request.text() });
+      if (url.pathname === "/v1/models") return Response.json({ data: [] });
+      if (url.pathname === "/v1/responses") request.signal.addEventListener("abort", () => cancelled.resolve());
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(Buffer.from("data: first\n\n"));
+          if (url.pathname === "/v1/responses") return;
+          await more.promise;
+          controller.enqueue(Buffer.from("data: second\n\n"));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream", "request-id": "r1" } });
+    },
+  });
+  using t = setup("http://127.0.0.1:1");
+  const { fleet, store } = t.hub;
+  Object.assign(fleet, { connected: () => ["daytona"], driver: () => (transport === "SSH" ? { reverse } : {}) });
+  const secrets = new Secrets(store.db, testEncryption);
+  const servers = new McpServers(secrets);
+  const models = new ModelHub(secrets);
+  const tunnels = new VmTunnels(fleet, servers, new McpProxy(servers), models, store);
+  models.onChange = servers.onChange = () => tunnels.sync();
+  const vm = (id: string) => tunnels.modelSecrets(store.vm(id)!);
+  try {
+    expect(vm("daytona")).toBeUndefined();
+    await models.connect(upstream.url.origin, "hub-key");
+    const { anthropicBaseUrl: base, anthropicAuthToken: token } = vm("daytona")!;
+    await reachable(base!, true);
+    const post = (path: string, headers: Record<string, string> = {}, init: RequestInit = {}) =>
+      fetch(base + path, { method: "POST", headers: { authorization: `Bearer ${token}`, ...headers }, body: "{}", ...init });
+
+    const sent = { "anthropic-version": "2023-06-01", "anthropic-beta": "one,two", "session-id": "s1", "x-stainless-lang": "js" };
+    const answer = await post("/v1/messages?beta=true", sent);
+    expect([answer.status, answer.headers.get("content-type"), answer.headers.get("request-id")]).toEqual([200, "text/event-stream", "r1"]);
+    // The first part is here while the hub still holds the second back.
+    const reader = answer.body!.getReader();
+    const read = async () => new TextDecoder().decode((await reader.read()).value);
+    expect(await read()).toBe("data: first\n\n");
+    more.resolve();
+    expect(await read()).toBe("data: second\n\n");
+    expect(asked.at(-1)).toMatchObject({ url: "/v1/messages?beta=true", body: "{}" });
+    expect(Object.fromEntries(asked.at(-1)!.headers)).toMatchObject({ ...sent, authorization: "Bearer hub-key" });
+
+    const leaving = new AbortController();
+    const long = await post("/v1/responses", {}, { signal: leaving.signal });
+    await long.body!.getReader().read();
+    leaving.abort();
+    await cancelled.promise;
+
+    const before = asked.length;
+    // Codex asks for a WebSocket first, and goes on with plain requests only after this answer.
+    const upgrade = await new Promise<string>((resolve, reject) => {
+      const { port, pathname } = new URL(base!);
+      const nonce = crypto.getRandomValues(Buffer.alloc(16)).toString("base64");
+      const socket = connect(Number(port), "127.0.0.1", () => socket.write(`GET ${pathname}/v1/responses HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${nonce}\r\n\r\n`));
+      socket.once("data", (data) => (resolve(String(data)), socket.destroy())).once("error", reject);
+    });
+    expect(upgrade).toStartWith("HTTP/1.1 426 ");
+    const large = await post("/v1/messages", {}, { body: new Uint8Array(16 * 1024 * 1024 + 1) });
+    expect([large.status, await large.json()]).toMatchObject([413, { error: { message: expect.stringContaining("16 MB") } }]);
+    servers.add("work", { type: "http", url: upstream.url.href, headers: {} });
+    for (const other of [vm("superserve")!.anthropicAuthToken, tunnels.entries("daytona")[0]!.token, "hub-key"]) {
+      expect((await post("/v1/messages", { authorization: `Bearer ${other}` })).status).toBe(403);
+    }
+    expect((await fetch(tunnels.entries("daytona")[0]!.url, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" })).status).toBe(403);
+    expect(asked.slice(before).filter(({ url }) => url.startsWith("/v1/"))).toEqual([]);
+
+    // Either of the two keeps the one port open.
+    models.disconnect();
+    expect(vm("daytona")).toBeUndefined();
+    await reachable(base!, true);
+    servers.remove("work");
+    await reachable(base!, false);
+  } finally {
+    await tunnels.close();
+  }
+}, 15_000);
+
+test.each(["T3", "SSH"])("headers that a connection names as its own stay on it over %s", async (transport) => {
+  const asked: Headers[] = [];
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      if (request.url.endsWith("/messages")) asked.push(request.headers);
+      return Response.json({ data: [] }, { headers: { connection: "keep-alive, X-Hub-Hop", "x-hub-hop": "1", "request-id": "r1" } });
+    },
+  });
+  await using vm = await modelVm(transport, upstream.url.origin);
+  const answer = await vm.post("/v1/messages", { headers: { connection: "keep-alive, X-Local-Trace", "x-local-trace": "1", "session-id": "s1" } });
+  expect([asked[0]!.get("x-local-trace"), asked[0]!.get("session-id")]).toEqual([null, "s1"]);
+  expect([answer.headers.get("x-hub-hop"), answer.headers.get("request-id")]).toEqual([null, "r1"]);
+});
+
+test.each(["T3", "SSH"])("disconnecting the model hub ends its running answers over %s, and nothing else on the tunnel", async (transport) => {
+  const cancelled: string[] = [];
+  const asked: string[] = [];
+  const mcpAnswer = Promise.withResolvers<void>();
+  let answers!: ReadableStreamDefaultController<Uint8Array>;
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/v1/models") return Response.json({ data: [] });
+      const body = await request.text();
+      if (pathname === "/mcp") {
+        if (!body.includes("tools/list")) return new Response(null, { status: 404 });
+        asked.push(pathname);
+        await mcpAnswer.promise;
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
+      }
+      asked.push(pathname);
+      request.signal.addEventListener("abort", () => cancelled.push(pathname));
+      if (pathname === "/v1/responses") await new Promise(() => {});
+      return new Response(new ReadableStream({ start: (controller) => void (answers = controller).enqueue(Buffer.from("first")) }));
+    },
+  });
+  using next = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
+  await using vm = await modelVm(transport, upstream.url.origin);
+  const reader = (await vm.post("/v1/messages")).body!.getReader();
+  const read = async () => new TextDecoder().decode((await reader.read()).value);
+  expect(await read()).toBe("first");
+  const waiting = vm.post("/v1/responses");
+  const mcp = vm.askMcp();
+  while (asked.length < 3) await Bun.sleep(5);
+
+  // Another hub in its place is for the requests from then on.
+  await vm.models.connect(next.url.origin, "hub-key");
+  answers.enqueue(Buffer.from("second"));
+  expect(await read()).toBe("second");
+  expect(await (await vm.post("/v1/messages")).json()).toEqual({ data: [] });
+  expect(cancelled).toEqual([]);
+
+  vm.models.disconnect();
+  expect(await Promise.race([reader.read().then(() => "went on", () => "ended"), Bun.sleep(2_000).then(() => "still open")])).toBe("ended");
+  const refused = await waiting;
+  expect([refused.status, await refused.json()]).toMatchObject([410, { error: { message: expect.stringContaining("disconnected") } }]);
+  while (cancelled.length < 2) await Bun.sleep(5);
+  mcpAnswer.resolve();
+  expect(await (await mcp).json()).toMatchObject({ result: { tools: [] } });
+}, 15_000);
+
+test("large requests from a VM wait for each other on a slow connection, and never end its tunnel", async () => {
+  const sizes: number[] = [];
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.method === "POST") sizes.push((await request.arrayBuffer()).byteLength);
+      return Response.json({ data: [] });
+    },
+  });
+  using t = setup("http://127.0.0.1:1");
+  Object.assign(t.hub.fleet, { connected: () => ["daytona"] });
+  const secrets = new Secrets(t.hub.store.db, testEncryption);
+  const servers = new McpServers(secrets);
+  const models = new ModelHub(secrets);
+  const tunnels = new VmTunnels(t.hub.fleet, servers, new McpProxy(servers), models, t.hub.store);
+  models.onChange = () => tunnels.sync();
+  try {
+    await models.connect(upstream.url.origin, "hub-key");
+    const { anthropicBaseUrl: base, anthropicAuthToken: token } = tunnels.modelSecrets(t.hub.store.vm("daytona")!)!;
+    await reachable(base!, true);
+    for (const pump of t.pumps) pump.pause();
+    const body = new Uint8Array(12 * 1024 * 1024);
+    const sent = Promise.all([1, 2, 3].map(() => fetch(base + "/v1/messages", { method: "POST", headers: { authorization: `Bearer ${token}` }, body }).then(({ status }) => status, () => "dropped")));
+    await Bun.sleep(500);
+    for (const pump of t.pumps) pump.resume();
+    expect(await sent).toEqual([200, 200, 200]);
+    expect(sizes).toEqual([body.length, body.length, body.length]);
+  } finally {
+    await tunnels.close();
+  }
+}, 15_000);
+
+/** An upload under the size of one request that never ends. */
+const unending = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(new Uint8Array(15 * 1024 * 1024)) });
+
+test.each(["T3", "SSH"])("each VM recovers its model request budget when responses finish over %s", async (transport) => {
+  let arrived = 0;
+  let answer = Promise.withResolvers<void>();
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ data: [] });
+      await request.arrayBuffer();
+      if (request.url.endsWith("/mcp")) return new Response(null, { status: 404 });
+      arrived++;
+      const { promise } = answer;
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(Buffer.from("first"));
+          await promise;
+          controller.close();
+        },
+      }));
+    },
+  });
+  await using vm = await modelVm(transport, upstream.url.origin);
+  const body = new Uint8Array(15 * 1024 * 1024);
+  /** Four requests that fit, each with the first part of its answer. */
+  const fill = async (init: RequestInit = {}) => {
+    const all = await Promise.all([1, 2, 3, 4].map(() => vm.post("/v1/messages", { body, ...init })));
+    expect(all.map(({ status }) => status)).toEqual([200, 200, 200, 200]);
+    return all;
+  };
+  const running = await fill();
+  expect((await vm.post("/v1/messages", { body })).status).toBe(429);
+  expect(arrived).toBe(4);
+  answer.resolve();
+  await Promise.all(running.map((response) => response.arrayBuffer()));
+
+  // Those an agent leaves count no more, whether answered or still on their way.
+  answer = Promise.withResolvers();
+  const leaving = new AbortController();
+  await fill({ signal: leaving.signal });
+  leaving.abort();
+  await Bun.sleep(200);
+  const sending = new AbortController();
+  const unsent = [1, 2, 3, 4].map(() => vm.post("/v1/messages", { body: unending(), signal: sending.signal }).catch(() => "left"));
+  await Bun.sleep(300);
+  sending.abort();
+  await Promise.all(unsent);
+  await Bun.sleep(200);
+  await fill();
+}, 20_000);
+
+test.each(["T3", "SSH"])("requests that outlive their tunnel over %s still count on the next one", async (transport) => {
+  using upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
+  await using vm = await modelVm(transport, upstream.url.origin);
+  const answer = Promise.withResolvers<void>();
+  let held = 0;
+  vm.models.handle = async (request) => {
+    await request.arrayBuffer();
+    held++;
+    await answer.promise;
+    return new Response();
+  };
+  const post = () => vm.post("/v1/messages", { body: new Uint8Array(15 * 1024 * 1024) }).then(({ status }) => status, () => "dropped");
+  const all = [1, 2, 3, 4].map(post);
+  while (held < 4) await Bun.sleep(5);
+  vm.t.hub.fleet.emit("offline", "daytona");
+  expect(await Promise.all(all)).toEqual(["dropped", "dropped", "dropped", "dropped"]);
+  await reachable(vm.base, false);
+  vm.t.hub.fleet.emit("awake", "daytona");
+  await reachable(vm.base, true);
+  expect(await Promise.race([post(), Bun.sleep(2_000)])).toBe(429);
+  answer.resolve();
+  await Bun.sleep(50);
+  expect(await post()).toBe(200);
+}, 15_000);
+
+test.each(["T3", "SSH"])("linked environments over %s are independent of the model request budget", async (transport) => {
+  let arrived = 0;
+  const five = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  using local = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname === descriptor) return Response.json({ environmentId: "local" });
+      await request.arrayBuffer();
+      if (++arrived === 5) five.resolve();
+      await answer.promise;
+      return new Response();
+    },
+  });
+  using t = setup("http://127.0.0.1:1", local.port);
+  if (transport === "SSH") Object.assign(t.hub.fleet, { driver: () => ({ reverse }) });
+  const { url } = await t.routes.prepare("daytona", "local", "local", "code", "approval-required");
+  t.settings.set("peerRoutes", t.settings.get("peerRoutes").map((route) => ({ ...route, bearerHash: hashToken("Bearer peer") })));
+  const body = new Uint8Array(15 * 1024 * 1024);
+  const sent = [1, 2, 3, 4, 5].map(() => fetch(url + "/mcp", { method: "POST", headers: { authorization: "Bearer peer" }, body }).then(({ status }) => status));
+  await Promise.race([five.promise, ...sent]);
+  answer.resolve();
+  expect(await Promise.all(sent)).toEqual([200, 200, 200, 200, 200]);
+}, 15_000);
+
+test.each(["T3", "SSH"])("over %s only normalized model paths count toward the budget, even with MCP requests in flight", async (transport) => {
+  let asked = 0;
+  const five = Promise.withResolvers<void>();
+  const four = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ data: [] });
+      if (!(await request.text()).includes("tools/list")) return new Response(null, { status: 404 });
+      if (++asked === 5) five.resolve();
+      await answer.promise;
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
+    },
+  });
+  await using vm = await modelVm(transport, upstream.url.origin);
+  let held = 0;
+  vm.models.handle = async (request) => {
+    await request.arrayBuffer();
+    if (++held === 4) four.resolve();
+    await answer.promise;
+    return new Response();
+  };
+  const size = 15 * 1024 * 1024;
+  const mcp = [1, 2, 3, 4, 5].map(() => vm.askMcp({ padding: "x".repeat(size) }).then(({ status }) => status));
+  await Promise.race([five.promise, ...mcp]);
+  const models = [1, 2, 3, 4].map(() => vm.post("/v1/messages", { body: new Uint8Array(size) }).then(({ status }) => status));
+  await Promise.race([four.promise, ...models]);
+  // `fetch` would resolve the dots before it sends the path.
+  const { port } = new URL(vm.base);
+  const refused = new Promise<number | undefined>((resolve, reject) => {
+    request({ host: "127.0.0.1", port, path: "/mcp/../models/v1/messages", method: "POST", headers: { authorization: `Bearer ${vm.token}` } }, (response) => resolve(response.resume().statusCode))
+      .on("error", reject)
+      .end(Buffer.alloc(size));
+  });
+  const fifth = await Promise.race([refused, Bun.sleep(5_000)]);
+  answer.resolve();
+  expect(await Promise.all(mcp)).toEqual([200, 200, 200, 200, 200]);
+  expect(await Promise.all(models)).toEqual([200, 200, 200, 200]);
+  expect(fifth).toBe(429);
+}, 15_000);
+
+test("many uploads without a length count over SSH while they are read", async () => {
+  using upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
+  await using vm = await modelVm("SSH", upstream.url.origin);
+  const leaving = new AbortController();
+  const upload = () => vm.post("/v1/messages", { body: unending(), signal: leaving.signal }).then(({ status }) => status, () => "left");
+  const all = [1, 2, 3, 4, 5].map(upload);
+  expect(await Promise.race([...all, Bun.sleep(5_000)])).toBe(429);
+  leaving.abort();
+  expect((await Promise.all(all)).toSorted()).toEqual([429, "left", "left", "left", "left"]);
+});
+
+test("uploads that agents leave are not kept on the VM while its connection is stuck", async () => {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await new Promise((resolve) => probe.once("listening", resolve));
+  const { port } = probe.address() as { port: number };
+  await new Promise((resolve) => probe.close(resolve));
+  const program = peerProgram("secret", "proof", port, "").replace("setsid nohup", Bun.which("setsid") ? "setsid nohup" : "nohup");
+  const child = Bun.spawn(["bash", "-c", `${program}\necho " $!"`], { stdout: "pipe" });
+  const [channel, pid] = (await new Response(child.stdout).text()).trim().split(/\s+/).map(Number);
+  const memory = () => Number(Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)]).stdout) / 1024;
+  const bridge = connect(channel!, "127.0.0.1", () => bridge.write('{"secret":"secret"}\n'));
+  try {
+    await new Promise((resolve) => bridge.once("data", resolve));
+    bridge.pause();
+    const body = Buffer.alloc(15 * 1024 * 1024);
+    const upload = async () => {
+      const sent = request({ host: "127.0.0.1", port, path: "/models/v1/messages", method: "POST" }).on("error", () => {});
+      await new Promise<void>((resolve) => sent.end(body, resolve));
+      await Bun.sleep(50);
+      return sent;
+    };
+    // The first fills the connection, so the others wait for it.
+    (await upload()).destroy();
+    await Bun.sleep(200);
+    const before = memory();
+    for (let i = 0; i < 20; i++) (await upload()).destroy();
+    const staying = await upload();
+    expect(memory() - before).toBeLessThan(150);
+
+    const arrived: number[] = [];
+    let line = "";
+    const both = new Promise<void>((resolve) => bridge.setEncoding("utf8").on("data", (data: string) => {
+      const lines = (line + data).split("\n");
+      line = lines.pop()!;
+      for (const text of lines) if (text.includes('"body"')) arrived.push((JSON.parse(text) as { id: number }).id);
+      if (arrived.length === 2) resolve();
+    }));
+    bridge.resume();
+    await both;
+    expect(arrived).toEqual([1, 22]);
+    staying.destroy();
+  } finally {
+    bridge.destroy();
+  }
+}, 15_000);
+
+test("disconnecting the model hub ends uploads that are still on their way over SSH, and they count no more", async () => {
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: async (request) => (request.method === "POST" && (await request.arrayBuffer()), Response.json({ data: [] })),
+  });
+  await using vm = await modelVm("SSH", upstream.url.origin);
+  const leaving = new AbortController();
+  const uploads = [1, 2, 3, 4, 5].map(() => vm.post("/v1/messages", { body: unending(), signal: leaving.signal }).then(({ status }) => status, () => "dropped"));
+  try {
+    expect(await Promise.race(uploads)).toBe(429);
+    vm.models.disconnect();
+    await vm.models.connect(upstream.url.origin, "hub-key");
+    const next = vm.post("/v1/messages", { body: new Uint8Array(15 * 1024 * 1024) }).then(({ status }) => status);
+    expect(await Promise.race([next, Bun.sleep(3_000)])).toBe(200);
+  } finally {
+    leaving.abort();
+    await Promise.all(uploads);
+  }
+}, 15_000);

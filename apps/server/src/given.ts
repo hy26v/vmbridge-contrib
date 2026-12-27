@@ -7,16 +7,16 @@ import type { VmCredentials } from "./vm/runtime.ts";
 export function givenBy(credentials: VmCredentials, encryption: Encryption): GivenCredential[] {
   const entry = (kind: GivenCredential["kind"], name: string, method: HeldCredential["method"], value?: string) =>
     value ? [{ kind, name, method, fingerprint: encryption.fingerprint(value) }] : [];
-  const { github, githubOwners = [], githubTokens, env = {} } = credentials;
+  const { github, githubOwners = [], githubTokens, env = {}, ownModelKey } = credentials;
   // An app's own tokens run out within the hour and VM Bridge ends them itself, so only a saved one needs replacing.
   const saved = githubTokens?.filter((token) => token.saved) ?? [...githubOwners, ...(github?.token ? [{ owner: "*", token: github.token }] : [])];
   const type = (token: string) => (token.startsWith("github_pat_") ? "fine-grained" : "classic");
   return [
     ...saved.flatMap(({ owner, token }) => (owner === "*" ? entry("github", github?.login ?? "", type(token), token) : entry("github-owner", owner, type(token), token))),
     ...entry("codex", "", "chatgpt", credentials.codexSignIn),
-    ...entry("codex", "", "api-key", credentials.codexApiKey),
+    ...(ownModelKey ? [] : entry("codex", "", "api-key", credentials.codexApiKey)),
     ...entry("claude", "", "setup-token", credentials.claudeOAuthToken),
-    ...entry("claude", "", "auth-token", credentials.anthropicAuthToken),
+    ...(ownModelKey ? [] : entry("claude", "", "auth-token", credentials.anthropicAuthToken)),
     ...entry("opencode", "", "api-key", credentials.opencodeApiKey),
     ...Object.entries(env).flatMap(([name, value]) => entry("env", name, null, value)),
   ];

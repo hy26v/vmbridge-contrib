@@ -44,6 +44,8 @@ export interface AgentSecrets {
   anthropicAuthToken?: string;
   anthropicBaseUrl?: string;
   opencodeApiKey?: string;
+  /** Claude's and Codex's keys are the VM's own for the model hub (see vm-tunnels.ts), and open nothing outside it. */
+  ownModelKey?: true;
 }
 
 const agentSecrets: Record<AgentKind, (keyof AgentSecrets)[]> = {
@@ -89,10 +91,10 @@ const slug = (text: string) =>
     .slice(0, 40) || "default";
 
 /** Asks a service to list models with the token. Only a 401 means the token is wrong. */
-async function checkToken(url: string, headers: Record<string, string>, service: string, notFound = `${service} answered 404.`) {
+export async function checkToken(url: string, headers: Record<string, string>, service: string, notFound = `${service} answered 404.`, redirect: RequestInit["redirect"] = "follow") {
   let response: Response;
   try {
-    response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+    response = await fetch(url, { headers, redirect, signal: AbortSignal.timeout(15_000) });
   } catch {
     throw new InvalidSignIn(`Could not reach ${service}.`);
   }
@@ -101,10 +103,24 @@ async function checkToken(url: string, headers: Record<string, string>, service:
     throw new InvalidSignIn(`${service} answered with a web page, not a list of models. Check the path in the base URL.`);
   }
   // 403 means the token is real but may not list models, which is enough for a sign-in check.
-  if (response.ok || response.status === 403) return;
+  if (response.ok || response.status === 403) return response;
   if (response.status === 401) throw new InvalidSignIn(`${service} rejected that token.`);
   throw new InvalidSignIn(response.status === 404 ? notFound : `${service} answered ${response.status}.`);
 }
+
+export function parseBaseUrl(text: string) {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new InvalidSignIn("The base URL is not a valid URL.");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new InvalidSignIn("The base URL must start with https:// or http://.");
+  return url.toString().replace(/\/+$/, "");
+}
+
+/** Codex's auth.json for a key. */
+export const keyAuthJson = (key: string) => JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: key }, null, 2);
 
 const anthropicHeaders = (token: string) => ({
   authorization: `Bearer ${token}`,
@@ -160,10 +176,10 @@ export class AgentAuth {
     if (input.method === "setup-token") {
       await checkToken("https://api.anthropic.com/v1/models", anthropicHeaders(input.token), "Anthropic");
     } else if (input.method === "auth-token") {
-      baseUrl = input.baseUrl ? this.parseBaseUrl(input.baseUrl) : undefined;
+      baseUrl = input.baseUrl ? parseBaseUrl(input.baseUrl) : undefined;
       await checkToken(`${baseUrl ?? "https://api.anthropic.com"}/v1/models`, anthropicHeaders(input.token), baseUrl ? new URL(baseUrl).host : "Anthropic");
     } else if (input.agent === "codex") {
-      baseUrl = input.baseUrl ? this.parseBaseUrl(input.baseUrl) : undefined;
+      baseUrl = input.baseUrl ? parseBaseUrl(input.baseUrl) : undefined;
       // Checked from here, where a proxy on this machine answers, but Codex runs on the VMs.
       if (baseUrl && loopback.test(new URL(baseUrl).hostname)) throw new InvalidSignIn("VMs cannot reach localhost on this machine. Use an address they can reach.");
       await checkToken(`${baseUrl ?? "https://api.openai.com/v1"}/models`, { authorization: `Bearer ${input.token}` }, baseUrl ? new URL(baseUrl).host : "OpenAI", "The base URL has no list of models. It usually ends in /v1.");
@@ -287,7 +303,7 @@ export class AgentAuth {
     if (opencode) secrets.opencodeApiKey = opencode.token;
     const codexKey = inUse.codex ? this.find(inUse.codex) : undefined;
     if (codexKey?.method === "api-key" && codexKey.token) {
-      secrets.codexAuthJson = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: codexKey.token }, null, 2);
+      secrets.codexAuthJson = keyAuthJson(codexKey.token);
       secrets.codexApiKey = codexKey.token;
       if (codexKey.baseUrl) secrets.codexBaseUrl = codexKey.baseUrl;
       return secrets;
@@ -464,16 +480,5 @@ export class AgentAuth {
     let id = base;
     for (let n = 2; this.db.one("SELECT 1 FROM agent_profiles WHERE id = ?", id); n++) id = `${base}-${n}`;
     return id;
-  }
-
-  private parseBaseUrl(text: string) {
-    let url: URL;
-    try {
-      url = new URL(text);
-    } catch {
-      throw new InvalidSignIn("The base URL is not a valid URL.");
-    }
-    if (url.protocol !== "https:" && url.protocol !== "http:") throw new InvalidSignIn("The base URL must start with https:// or http://.");
-    return url.toString().replace(/\/+$/, "");
   }
 }

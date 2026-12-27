@@ -11,7 +11,7 @@ import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
 import { api, loopback, useLive, useTick } from "./api.ts";
 import { AgentLogo, Logo, ProviderLogo } from "./brand.tsx";
-import { agentNames, AgentSection, githubTokenHint, GitHubTokenRisks, githubTokenUrl, Providers, ProviderStatus } from "./Accounts.tsx";
+import { agentNames, AgentSection, githubTokenHint, GitHubTokenRisks, githubTokenUrl, Providers, ProviderStatus, signedInAgents } from "./Accounts.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { PairingLinks } from "./Devices.tsx";
 import { shake } from "./motion.tsx";
@@ -355,7 +355,7 @@ function ProviderStep({ overview, onNext }: { overview: Overview | null; onNext:
 }
 
 function AgentsStep({ overview, back, onNext }: { overview: Overview; back: ReactNode; onNext: () => void }) {
-  const signedIn = overview.agents.some((profile) => profile.inUse);
+  const signedIn = signedInAgents(overview).length > 0;
   return (
     <StepFrame
       title="Sign in to your agents"
@@ -659,7 +659,7 @@ function SkillsIcon() {
 
 function Done({ overview, sync, onOpen }: { overview: Overview; sync: boolean; onOpen: () => Promise<void> }) {
   const provider = overview.providers.find((entry) => entry.isDefault) ?? overview.providers[0];
-  const agents = overview.agents.filter((profile) => profile.inUse);
+  const agents = signedInAgents(overview);
   const device = overview.clients.find((client) => client.lastConnectedAt !== null) ?? overview.clients[0];
   // The setup panel turns into the dashboard's.
   const open = () => {
@@ -685,10 +685,10 @@ function Done({ overview, sync, onOpen }: { overview: Overview; sync: boolean; o
         agents.length === 0 ? (
           <span className="text-muted-foreground">Not signed in yet</span>
         ) : (
-          agents.map((profile) => (
-            <span key={profile.id} className="flex items-center gap-2">
-              <AgentLogo agent={profile.agent} className="size-5 rounded" />
-              {agentNames[profile.agent]}
+          agents.map((agent) => (
+            <span key={agent} className="flex items-center gap-2">
+              <AgentLogo agent={agent} className="size-5 rounded" />
+              {agentNames[agent]}
             </span>
           ))
         ),

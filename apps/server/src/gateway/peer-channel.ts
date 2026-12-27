@@ -29,7 +29,24 @@ interface Message extends Reply {
 
 export type PeerFetch = (path: string, method: string, headers: Headers, body: string | ArrayBuffer | undefined, signal: AbortSignal) => Promise<Response>;
 
-type Endpoint = { port: number; receive(request: Request): Promise<Response> } | { environmentId: string };
+type Endpoint = { port: number; receive(request: Request): Promise<Response>; budgetFor?: BudgetForPath } | { environmentId: string };
+
+export type BudgetForPath = (pathname: string) => OpenBytes | undefined;
+
+/** Counts a VM's model request bodies until their responses finish. */
+export class OpenBytes {
+  private held = 0;
+
+  take(bytes: number) {
+    if (this.held + bytes > 64 * 1024 * 1024) return false;
+    this.held += bytes;
+    return true;
+  }
+
+  release(bytes: number) {
+    this.held -= bytes;
+  }
+}
 
 const unavailable = () => new Error("The private VM channel is unavailable.");
 
@@ -87,6 +104,9 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
     if (!source || requests.has(id) || requests.size >= 64 || !path.startsWith("/")) return close();
     const controller = new AbortController();
     requests.set(id, controller);
+    const url = "http://127.0.0.1:" + source.port + path;
+    let open: OpenBytes | undefined;
+    let size = 0;
     try {
       let payload;
       if (upload) {
@@ -108,10 +128,14 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
           },
         });
       } else if (method === "POST") {
+        const bytes = Buffer.byteLength(body, "base64");
+        if (bytes > peerRequestBytes) return send({ id, status: 413, end: true });
+        open = source.budgetFor?.(new URL(url).pathname);
+        if (open && !open.take(bytes)) return send({ id, status: 429, end: true });
+        size = bytes;
         payload = Buffer.from(body, "base64");
-        if (payload.length > peerRequestBytes) return send({ id, status: 413, end: true });
       }
-      const request = new Request("http://127.0.0.1:" + source.port + path, {
+      const request = new Request(url, {
         method, headers: { ...headers, host: "127.0.0.1:" + source.port },
         body: payload, signal: controller.signal,
       });
@@ -122,6 +146,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
     } catch {
       send({ id, failed: true });
     } finally {
+      open?.release(size);
       uploads.delete(id);
       requests.delete(id);
     }
@@ -131,6 +156,8 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   let buffer = "";
   socket.addEventListener("message", ({ data }) => {
     if (signal.aborted) return;
+    // A large request can take longer to arrive than a ping may take to be answered.
+    last = Date.now();
     try {
       buffer += decoder.decode(data, { stream: true });
       if (buffer.length > 32 * 1024 * 1024) return close();
@@ -138,7 +165,6 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
       while ((index = buffer.indexOf("\n")) !== -1) {
         const message = JSON.parse(buffer.slice(0, index)) as Message;
         buffer = buffer.slice(index + 1);
-        last = Date.now();
         if (!authenticated) {
           if (message.proof !== proof) return close();
           authenticated = true;

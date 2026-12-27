@@ -122,6 +122,9 @@ export class CodexGateway implements LaunchAgent {
 
   /** A socket to Codex on the VM, waking the VM and starting Codex when it does not answer. */
   private async connect(vmId: string, leaving: AbortSignal) {
+    // The way to the model hub opens only once T3 answers.
+    const vm = this.store.vm(vmId);
+    if (vm && this.fleet.tunnels.modelSecrets(vm)) await this.fleet.ensure(vmId, leaving);
     if (this.fleet.machineReady(vmId)) {
       const socket = await this.fleet.codexSocket(vmId).catch(() => null);
       if (socket) {

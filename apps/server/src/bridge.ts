@@ -25,7 +25,7 @@ import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
 import { McpProxy, type StartCommand } from "./mcp/proxy.ts";
 import { McpServers, type LocalMcp } from "./mcp/servers.ts";
-import { McpTunnels } from "./mcp/tunnels.ts";
+import { ModelHub } from "./models/hub.ts";
 import { Moves } from "./moves.ts";
 import { Notifications } from "./notifications.ts";
 import { terminalAgents } from "./gateway/terminal-launch.ts";
@@ -38,6 +38,7 @@ import type { Sql } from "./sql.ts";
 import { Store } from "./store.ts";
 import { Traffic } from "./traffic.ts";
 import { Usage } from "./usage.ts";
+import { VmTunnels } from "./vm-tunnels.ts";
 import { VmFacts } from "./vm/facts.ts";
 import { initFileName, initMaxBytes } from "./vm/init-script.ts";
 import { OpenCodeSessions } from "./vm/opencode-sessions.ts";
@@ -83,12 +84,13 @@ export function openBridge(runtime: BridgeRuntime) {
   });
   const mcp = new McpServers(secrets, runtime.mcp);
   const mcpProxy = new McpProxy(mcp, runtime.mcp?.start);
-  const mcpTunnels = new McpTunnels(fleet, mcp, mcpProxy, store);
-  fleet.mcp = mcpTunnels;
+  const modelHub = new ModelHub(secrets);
+  const vmTunnels = new VmTunnels(fleet, mcp, mcpProxy, modelHub, store);
+  fleet.tunnels = vmTunnels;
   mcp.onStatus = () => fleet.emit("changed");
   mcp.onChange = () => {
     fleet.emit("changed");
-    mcpTunnels.sync();
+    vmTunnels.sync();
     // Settings files only, so nothing restarts. Agents read them as a session starts.
     void fleet.shareSkills();
   };
@@ -109,10 +111,14 @@ export function openBridge(runtime: BridgeRuntime) {
     fleet.emit("changed");
     void hub.credentialsChanged().catch(() => {});
   };
+  modelHub.onChange = () => {
+    vmTunnels.sync();
+    agents.onChange();
+  };
   const notifications = new Notifications(secrets, settings, store, traffic);
   hub.on("thread", (vmId, thread, before) => notifications.threadChanged(vmId, thread, before));
   hub.on("close", () => notifications.close());
-  hub.on("close", () => void mcpTunnels.close());
+  hub.on("close", () => void vmTunnels.close());
   const clones = new Clones(hub);
   const clients = new Clients(db);
   // What a VM's agents pushed before it slept is what the "@" menu lists while it sleeps, when the VM gave no list.
@@ -144,7 +150,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (fleet.moving(vmId)) void moves.dismiss(vmId).catch(() => {});
   });
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, mcp, mcpTunnels, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, moves, notifications, gateway, commands, opencode, ports, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, mcp, modelHub, vmTunnels, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, moves, notifications, gateway, commands, opencode, ports, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

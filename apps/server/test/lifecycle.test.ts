@@ -7,7 +7,9 @@ import type { ServerWebSocket } from "bun";
 import type { AgentAuth, AgentSecrets } from "../src/agent-auth/profiles.ts";
 import { BudgetReached } from "../src/budget.ts";
 import { hashToken } from "../src/auth/tokens.ts";
+import { openBridge } from "../src/bridge.ts";
 import { bunMachine } from "../src/bun/machine.ts";
+import { bunPasswords } from "../src/bun/password.ts";
 import { PrivatePeers } from "../src/bun/peer-routes.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -23,6 +25,9 @@ import { projectRoot } from "../src/gateway/paths.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import { restartUnlessRunning, sleepUnlessRunning, sleepWhenDone } from "../src/gateway/sleep.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
+import { McpProxy } from "../src/mcp/proxy.ts";
+import { McpServers } from "../src/mcp/servers.ts";
+import { ModelHub } from "../src/models/hub.ts";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { BudgetStatus, ProviderId } from "@vmbridge/contracts";
@@ -41,6 +46,7 @@ import { devRelayHeaders, devRelayPort } from "../src/vm/opencode.ts";
 import { takeCheckout } from "../src/vm/saved-checkout.ts";
 import { needMemoryPath } from "../src/vm/memory-skill.ts";
 import { Stats, statsCommand } from "../src/vm/stats.ts";
+import { VmTunnels } from "../src/vm-tunnels.ts";
 import { programFiles } from "./vm-program.ts";
 import { fakeGitHub } from "./fake-github.ts";
 import { testEncryption } from "./key.ts";
@@ -3170,6 +3176,76 @@ describe("placing new threads", () => {
     await fleet.shareCredentials();
     expect(given()).toContain("ghp_secret");
     expect(given()).not.toContain("postgres://main");
+  });
+
+  test("with a model hub, Claude and Codex on each VM get a key of its own in place of the sign-ins, but not one kept separate", async () => {
+    const { primary, fleet, hub, store, secrets, files, server, codex, placeThread } = await separated();
+    const models = new ModelHub(secrets);
+    const mcp = new McpServers(secrets);
+    fleet.tunnels = new VmTunnels(fleet, mcp, new McpProxy(mcp), models, store);
+    const env = () => files[envPath]!;
+    const token = () => /^export ANTHROPIC_AUTH_TOKEN='(.+)'$/m.exec(env())?.[1];
+    await hub.credentialsChanged();
+    expect(env()).toContain("export CLAUDE_CODE_OAUTH_TOKEN='claude-token'");
+    const restarts = server.restarts;
+
+    secrets.set("models.hub", JSON.stringify({ url: "http://hub.example", key: "hub-key" }));
+    await hub.credentialsChanged();
+    const own = token()!;
+    expect(server.env).toMatch(/^export ANTHROPIC_BASE_URL='http:\/\/127\.0\.0\.1:\d+\/models'$/m);
+    expect(server.env).not.toContain("claude-token");
+    expect(server.env).toContain("opencode-key");
+    expect(JSON.parse(codex()!)).toEqual({ auth_mode: "apikey", OPENAI_API_KEY: own });
+    expect(files["/workspace/.vmbridge/github-bin/codex"]).toMatch(/127\.0\.0\.1:\d+\/models\/v1/);
+    expect(JSON.stringify(files)).not.toContain("hub-key");
+    expect(server.restarts).toBe(restarts + 1);
+    // The same on every connect, and a renewed ChatGPT sign-in does not take its place.
+    await hub.credentialsChanged();
+    await fleet.syncCodexAuth();
+    expect([token(), JSON.parse(codex()!).OPENAI_API_KEY, server.restarts]).toEqual([own, own, restarts + 1]);
+    // Its key opens nothing outside the VM, so there is none to replace once the VM is not trusted.
+    expect(store.given(primary).filter(({ method }) => method === "api-key" || method === "auth-token").map(({ kind }) => kind)).toEqual(["opencode"]);
+
+    const second = await fleet.create();
+    await fleet.ensure(second.id);
+    expect(token()).toBeString();
+    expect(token()).not.toBe(own);
+    expect([primary, second.id].map((id) => fleet.stale(id))).toEqual([false, false]);
+
+    await placeThread();
+    expect(env()).toContain("export CLAUDE_CODE_OAUTH_TOKEN='claude-token'");
+    expect(token()).toBeUndefined();
+  });
+
+  test("connecting and disconnecting the model hub automatically updates an awake VM and its T3 server", async () => {
+    const { t3, db, fleet: fixture, files, server } = setup();
+    const { answer } = t3.state;
+    t3.state.answer = (tag, payload) => (tag === "server.getConfig" ? { environment: { orchestrationProtocolVersion: 2, environmentId: "e1" } } : answer(tag, payload));
+    const { fleet, hub, modelHub } = openBridge({
+      db,
+      key: () => ({ key: new Uint8Array(32).fill(7), location: "the test", created: false }),
+      passwords: bunPasswords,
+      openSocket,
+      prepare: () => {},
+    });
+    fleets.push(fleet);
+    fleet.driver = fixture.driver;
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
+    servers.push(upstream);
+    try {
+      const { id } = await fleet.create();
+      await fleet.ensure(id);
+      const usesHub = (env: string) => env.includes("ANTHROPIC_BASE_URL=");
+      // T3 reads the env file before it reconnects to the bridge.
+      const updated = (enabled: boolean) => fleet.connected().includes(id) && usesHub(files[envPath]!) === enabled && usesHub(server.env) === enabled;
+      expect(updated(false)).toBe(true);
+      await modelHub.connect(upstream.url.origin, "hub-key");
+      await until(() => updated(true));
+      modelHub.disconnect();
+      await until(() => updated(false));
+    } finally {
+      hub.close();
+    }
   });
 
   test("nothing else joins the VM of a repository kept separate, however full the others are", async () => {

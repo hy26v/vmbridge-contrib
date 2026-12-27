@@ -16,6 +16,13 @@ export const reads = new Set(["/api/links/thread/stream", "/api/links/thread/ite
 export const posts = new Set(["/mcp", "/api/peer-link/client-pairing"]);
 export const requestHeaders = ["accept", "content-type", "authorization", "mcp-session-id", "mcp-protocol-version", "t3-mode-limit", "t3-link-label", "t3-sender-thread"];
 export const responseHeaders = ["content-type", "mcp-session-id", "mcp-protocol-version", "t3-link-expires-at"];
+/** Where Claude and Codex on a VM reach the model hub (see models/hub.ts). Their headers all count, so all but these pass. */
+export const modelsPath = "/models";
+/** Headers for one connection only. `upgrade` is another, which the hub answers. */
+export const hopByHop = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding"];
+/** An error in the shape both Claude and Codex show the message of. */
+export const modelError = (message: string) => ({ type: "error", error: { type: "api_error", message } });
+export const modelTooLarge = `VM Bridge passes on at most ${peerRequestBytes / 1024 / 1024} MB in one request. Start a new conversation or attach less.`;
 export const targetOrigin = "http://127.0.0.1:" + t3Port;
 
 /**
@@ -53,23 +60,36 @@ const server = net.createServer(socket => {
     if (pending.size >= 64 || req.headers.host !== host + ":" + port || req.headers.origin !== undefined ||
         !/^\/(?![\/\\])/.test(req.url) || !["GET", "POST", "DELETE"].includes(req.method)) return res.writeHead(403).end();
     const upload = isUpload(req.method, req.url, req.headers["content-type"]);
+    // As VM Bridge will read the path, so no other one gets its headers through.
+    const models = new URL(req.url, "http://" + host).pathname.startsWith("${modelsPath}/");
     const max = upload ? ${maxUploadBytes} : limit;
-    if (Number(req.headers["content-length"]) > max) return res.writeHead(413).end();
+    const tooLarge = () => models ? res.writeHead(413, { "content-type": "application/json" }).end(${JSON.stringify(JSON.stringify(modelError(modelTooLarge)))}) : res.writeHead(413).end();
+    if (Number(req.headers["content-length"]) > max) return tooLarge();
     const id = ++next;
     pending.set(id, res);
-    res.on("close", () => { if (pending.delete(id)) send({ id, cancel: true }); });
-    const start = { id, path: req.url, method: req.method,
-      headers: headers(req.headers, upload ? ["content-type"] : [...${JSON.stringify(requestHeaders)}, ...Object.keys(req.headers).filter(name => name.startsWith("mcp-"))]) };
+    const left = new AbortController();
+    res.on("close", () => {
+      left.abort();
+      if (pending.delete(id)) send({ id, cancel: true });
+    });
+    // Ends with the request, which would keep its body until then.
+    const drained = () => once(socket, "drain", { signal: left.signal });
+    const named = (req.headers.connection ?? "").toLowerCase().split(",").map(name => name.trim()).filter(name => name !== "upgrade");
+    const passed = upload ? ["content-type"] : models ? Object.keys(req.headers).filter(name => !${JSON.stringify(hopByHop)}.includes(name) && !named.includes(name)) :
+      [...${JSON.stringify(requestHeaders)}, ...Object.keys(req.headers).filter(name => name.startsWith("mcp-"))];
+    const start = { id, path: req.url, method: req.method, headers: headers(req.headers, passed) };
     if (upload) send({ ...start, upload: true });
     const chunks = [];
     let size = 0;
     for await (const chunk of req) {
       if (!pending.has(id)) return;
       size += chunk.length;
-      if (size > max) return res.writeHead(413).end();
+      if (size > max) return tooLarge();
       if (!upload) chunks.push(chunk);
-      else if (!send({ id, chunk: chunk.toString("base64") })) await once(socket, "drain");
+      else if (!send({ id, chunk: chunk.toString("base64") })) await drained();
     }
+    // One large request at a time on a slow connection: together they would fill the socket, which ends every stream.
+    while (!upload && socket.writableLength > limit / 4) await drained();
     if (pending.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
   }
   async function forward(message) {

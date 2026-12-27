@@ -181,7 +181,7 @@ class Session {
 
 /**
  * Answers the agents' MCP requests with the servers the user added. VMs never get a key or a sign-in: an agent talks to
- * an address on its own VM (see tunnels.ts), and VM Bridge adds them as it passes the request on.
+ * an address on its own VM (see vm-tunnels.ts), and VM Bridge adds them as it passes the request on.
  */
 export class McpProxy {
   private readonly sessions = new Map<string, Session>();

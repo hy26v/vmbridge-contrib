@@ -51,6 +51,7 @@ function setup({ awake = true } = {}) {
   const askers: (AbortSignal | undefined)[] = [];
   const fleet = Object.assign(new EventEmitter(), {
     leaveMs: 5,
+    tunnels: { modelSecrets: () => undefined },
     machineReady: () => up,
     machine: async (_id: string, _detail: undefined, signal?: AbortSignal) => void (calls.wakes++, askers.push(signal), (up = true)),
     codex: async () => void calls.starts++,
@@ -180,6 +181,18 @@ describe("Codex gateway", () => {
     expect(askers[0]?.aborted).toBe(false);
     await Bun.sleep(20);
     expect(askers[0]?.aborted).toBe(true);
+  });
+
+  test("with a model hub, what the app sent waits for T3 too, as the way to the hub opens with it", async () => {
+    const { gateway, fleet, calls } = setup();
+    const t3 = Promise.withResolvers<void>();
+    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}) }, ensure: () => t3.promise });
+    const app = open(gateway, session());
+    app.send("prompt");
+    await Bun.sleep(20);
+    expect([app.received, calls.opened]).toEqual([[], 0]);
+    t3.resolve();
+    expect(await app.until(1)).toEqual(["prompt"]);
   });
 
   test("notes a prompt for `resume` and as use of the VM, but not what the app does by itself", async () => {

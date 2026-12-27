@@ -32,6 +32,7 @@ import { Capy } from "./Capy.tsx";
 import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
 import { McpServers } from "./McpServers.tsx";
+import { ModelHub } from "./ModelHub.tsx";
 import { Row, useList } from "./motion.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 import { sizePrice } from "./price.tsx";
@@ -88,7 +89,7 @@ export function Accounts({ overview }: { overview: Overview }) {
           <GitHub overview={overview} />
         </>
       )}
-      {tab === "agents" && <Agents profiles={overview.agents} />}
+      {tab === "agents" && <Agents overview={overview} />}
       {tab === "mcp" && <McpServers overview={overview} />}
       {tab === "capy" && overview.capy && <Capy capy={overview.capy} />}
     </Page>
@@ -1077,20 +1078,34 @@ const methodNames: Record<AgentAuthMethod, string> = {
   "auth-token": "Auth token",
   "api-key": "API key",
 };
-const savedToast = "Saved. VMs get it as soon as nothing is running on them.";
+export const savedToast = "Saved. VMs get it as soon as nothing is running on them.";
 
-function Agents({ profiles }: { profiles: AgentProfile[] }) {
-  return agentKinds.map((agent) => <AgentSection key={agent} agent={agent} profiles={profiles.filter((profile) => profile.agent === agent)} />);
+/** The agents VMs can use now, with a sign-in of their own or through CLIProxyAPI. */
+export const signedInAgents = ({ agents, modelHub }: Overview) =>
+  agentKinds.filter((agent) => (modelHub && agent !== "opencode") || agents.some((profile) => profile.agent === agent && profile.inUse));
+
+function Agents({ overview }: { overview: Overview }) {
+  return (
+    <>
+      <ModelHub overview={overview} />
+      {agentKinds.map((agent) => (
+        <AgentSection key={agent} agent={agent} profiles={overview.agents.filter((profile) => profile.agent === agent)} replaced={overview.modelHub !== null && agent !== "opencode"} />
+      ))}
+    </>
+  );
 }
 
-/** `collapsed` keeps the sign-in form closed until asked for, for onboarding where signing in is optional. */
-export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind; profiles: AgentProfile[]; collapsed?: boolean }) {
+/**
+ * `collapsed` keeps the sign-in form closed until asked for, for onboarding where signing in is optional. So does
+ * `replaced`: CLIProxyAPI takes the place of these sign-ins on most VMs.
+ */
+export function AgentSection({ agent, profiles, collapsed, replaced }: { agent: AgentKind; profiles: AgentProfile[]; collapsed?: boolean; replaced?: boolean }) {
   const [adding, setAdding] = useState(false);
   const action = useAction();
   const rows = useList(profiles, (profile) => profile.id);
-  const open = adding || (!collapsed && profiles.length === 0);
+  const open = adding || (!collapsed && !replaced && profiles.length === 0);
   const done = () => setAdding(false);
-  const cancel = collapsed || profiles.length ? done : undefined;
+  const cancel = collapsed || replaced || profiles.length ? done : undefined;
   return (
     <Section
       title={agentNames[agent]}
@@ -1125,7 +1140,7 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
               </ItemContent>
               <ItemActions>
                 {profile.inUse ? (
-                  <Badge variant="secondary">In use</Badge>
+                  <Badge variant="secondary">{replaced ? "Selected" : "In use"}</Badge>
                 ) : (
                   <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/agents/${profile.id}/use`, { body: {} }))}>
                     Use
@@ -1141,7 +1156,8 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
                       .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
                   }
                 >
-                  {profile.inUse && (profiles.length > 1 ? `VMs switch to another ${agentNames[agent]} sign-in. ` : `VMs can no longer use ${agentNames[agent]}. `)}
+                  {profile.inUse &&
+                    `VMs ${replaced ? "kept separate or with limited internet " : ""}${profiles.length > 1 ? `switch to another ${agentNames[agent]} sign-in` : `can no longer use ${agentNames[agent]}`}. `}
                   To use it again, sign in again.
                 </ConfirmButton>
               </ItemActions>
@@ -1192,7 +1208,7 @@ export function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean
   );
 }
 
-const cliProxyGuide = "https://help.router-for.me/introduction/quick-start.html";
+export const cliProxyGuide = "https://help.router-for.me/introduction/quick-start.html";
 
 function MethodPicker<Id extends string>({ agent, methods, value, onChange }: {
   agent: AgentKind;

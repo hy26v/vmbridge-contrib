@@ -33,7 +33,7 @@ import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
 import { Backend, previewAnswers, previewTarget, TokenRejected } from "./vm/backend.ts";
-import { onlyAgent, type AgentAuth } from "./agent-auth/profiles.ts";
+import { onlyAgent, type AgentAuth, type AgentSecrets } from "./agent-auth/profiles.ts";
 import { githubOwners, githubTokenFor } from "./github.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
@@ -68,10 +68,11 @@ import {
 import { readOpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { codexBusy, codexFolders, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
 import { takeCheckout } from "./vm/saved-checkout.ts";
-import { syncSkills, type VmMcpServer } from "./vm/skills.ts";
+import { syncSkills } from "./vm/skills.ts";
 import { readT3Log } from "./vm/t3-log.ts";
 import { forgetProgram, programSessions, programsBusy, terminalPrograms, type ProgramSession, type SessionState } from "./vm/terminal-programs.ts";
 import { checkoutRoot, clearCaches, clonedPath, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, writeGitHubTokens, type VmCredentials } from "./vm/runtime.ts";
+import type { VmTunnels } from "./vm-tunnels.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -458,8 +459,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Runs once a VM's backend is connected, before anyone else can use it. */
   onConnect: (vmId: string, backend: Backend) => Promise<void> = async () => {};
-  /** The MCP servers a VM's agents reach through VM Bridge (see mcp/tunnels.ts). The bridge sets it. */
-  mcp: { entries(vmId: string): VmMcpServer[]; connect(vmId: string, backend: Backend, box: Box): Promise<void> } = { entries: () => [], connect: async () => {} };
+  /** The MCP servers and models a VM's agents reach through VM Bridge (see vm-tunnels.ts). The bridge sets it. */
+  tunnels: Pick<VmTunnels, "entries" | "modelSecrets" | "connect"> = { entries: () => [], modelSecrets: () => undefined, connect: async () => {} };
 
   /** Providers connected by signing in (see `ProviderDefinition.signIn`). */
   signIns: Partial<Record<ProviderId, SignIn & { connection(): string | null }>> = {};
@@ -1766,8 +1767,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.refuseDistrusted(vm.id);
       // The version the server runs, which stays the older one while a busy VM waits to restart.
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: server.version ?? version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
-      // Agents look for their MCP servers as a turn starts, so the way there is open before the VM counts as awake.
-      await Promise.all([this.onConnect(vm.id, backend), this.mcp.connect(vm.id, backend, box)]);
+      // Agents need their MCP servers and models as a turn starts, so the way there is open before the VM counts as awake.
+      await Promise.all([this.onConnect(vm.id, backend), this.tunnels.connect(vm.id, backend, box)]);
       this.refuseDistrusted(vm.id);
       watch.lap("read T3 config");
     } catch (error) {
@@ -1953,7 +1954,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** The skills, instructions and MCP servers a VM should have now. */
   skillState(vm: VmRow) {
-    return this.skills.state({ memory: this.canGrow(vm), mcp: this.mcp.entries(vm.id) });
+    return this.skills.state({ memory: this.canGrow(vm), mcp: this.tunnels.entries(vm.id) });
   }
 
   /**
@@ -4181,9 +4182,17 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     return agent === "codex";
   }
 
-  /** VMs of one kind get the same sign-ins and variables. */
-  private credentialsKind(vm: Pick<VmRow, "own">) {
-    return JSON.stringify([vm.own?.repo ?? null, this.limits(vm) ?? null]);
+  /** VMs of one kind get the same sign-ins and variables. One that uses the model hub has its own key for it. */
+  private credentialsKind(vm: Pick<VmRow, "id" | "own">) {
+    return JSON.stringify([vm.own?.repo ?? null, this.limits(vm) ?? null, this.tunnels.modelSecrets(vm) ? vm.id : null]);
+  }
+
+  /** The agent sign-ins one VM gets, of those saved here. The model hub takes the place of Claude's and Codex's. */
+  private signInsOf(vm: Pick<VmRow, "id" | "own">, saved: AgentSecrets): AgentSecrets {
+    const models = this.tunnels.modelSecrets(vm);
+    if (models) return { ...onlyAgent(saved, "opencode"), ...models };
+    const agent = this.limits(vm)?.agent;
+    return agent ? onlyAgent(saved, agent) : saved;
   }
 
   /** Looks up what every kind of VM gets now, sleeping ones too, so the dashboard can tell which are behind. */
@@ -4193,9 +4202,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
   }
 
   /** What VM Bridge gives every VM of this kind. */
-  private async credentials(vm: Pick<VmRow, "own">): Promise<VmCredentials> {
+  private async credentials(vm: Pick<VmRow, "id" | "own">): Promise<VmCredentials> {
     const limits = this.limits(vm);
-    const signIns = await this.agents.vmSecrets();
+    const signIns = this.signInsOf(vm, await this.agents.vmSecrets());
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const saved = token && account && limits?.github !== false ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
@@ -4211,7 +4220,7 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     const active = this.githubApps.active && limits?.github !== false;
     const env = { ...(limits ? {} : envVars(this.secrets)), ...(vm.own ? repoEnvVars(this.secrets, vm.own.repo) : {}) };
     const credentials: VmCredentials = {
-      ...(limits?.agent ? onlyAgent(signIns, limits.agent) : signIns),
+      ...signIns,
       github: active ? this.author(saved ?? owners[0]) : saved,
       ...(owners.length && !active ? { githubOwners: owners } : {}),
       ...(Object.keys(env).length ? { env } : {}),
@@ -4234,7 +4243,7 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
 
   /** What one VM gets: what every VM gets, and with a GitHub App the tokens for its own repositories. */
   private async credentialsFor(vmId: string): Promise<VmCredentials> {
-    const credentials = await this.credentials(this.store.vm(vmId) ?? { own: null });
+    const credentials = await this.credentials(this.store.vm(vmId) ?? { id: vmId, own: null });
     return this.githubApps.active ? { ...credentials, githubTokens: await this.githubTokens(vmId) } : credentials;
   }
 
@@ -4307,13 +4316,13 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
    * a refresh here or as another VM woke, or when the last write failed. VMs cannot refresh it themselves.
    */
   async syncCodexAuth() {
-    const { codexAuthJson } = await this.agents.vmSecrets();
-    if (!codexAuthJson) return;
+    const saved = await this.agents.vmSecrets();
     await Promise.all(
       [...this.boxes].map(async ([vmId, box]) => {
         // One still being prepared gets it there, once VM Bridge has looked at the file it holds.
         const vm = this.store.vm(vmId);
-        if (!vm || !this.getsCodex(vm) || !this.prepared.has(vmId) || this.codexGiven.get(box) === codexAuthJson) return;
+        const codexAuthJson = vm && this.signInsOf(vm, saved).codexAuthJson;
+        if (!codexAuthJson || !this.prepared.has(vmId) || this.codexGiven.get(box) === codexAuthJson) return;
         // One that has yet to get the current sign-ins gets this with them: its Codex may still go to a key's address.
         if (this.installed.get(box) !== this.latest.get(this.credentialsKind(vm))) return;
         try {

@@ -57,6 +57,7 @@ import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type S
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
 import { McpError, type McpServers } from "./mcp/servers.ts";
+import type { ModelHub } from "./models/hub.ts";
 import { MoveRefused, type Moves } from "./moves.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
@@ -113,6 +114,7 @@ export interface AdminDeps {
   gateway: T3Gateway;
   opencode: OpenCodeGateway;
   agents: AgentAuth;
+  modelHub: ModelHub;
   stats: Stats;
   openCodeSessions: OpenCodeSessions;
   pullRequests: PullRequests;
@@ -259,7 +261,7 @@ export class Admin {
   }
 
   private async route(request: Request, path: string, { address, secure }: RequestOrigin): Promise<Response> {
-    const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills, mcp } = this.deps;
+    const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, modelHub, skills, mcp } = this.deps;
     const method = request.method;
     const [, section, id, action, item] = path.split("/");
     const place = { device: browserName(request), address };
@@ -795,6 +797,20 @@ export class Admin {
       note("secret-removed", removed && signInName(removed));
       return json({ ok: true });
     }
+    // Its key goes in and never comes out.
+    if (path === "/model-hub" && method === "PUT") {
+      const input = await body(request);
+      const key = text(input.key, "The API key");
+      if (!key) throw new BadRequest("Paste the API key.");
+      await modelHub.connect(text(input.url, "The base URL"), key);
+      note("secret-changed", "CLIProxyAPI");
+      return json(modelHub.info());
+    }
+    if (path === "/model-hub" && method === "DELETE") {
+      modelHub.disconnect();
+      note("secret-removed", "CLIProxyAPI");
+      return json({ ok: true });
+    }
     if (path === "/claude-login" && method === "POST") return json(agents.startClaudeLogin());
     if (section === "claude-login" && id && method === "POST") {
       const input = await body(request);
@@ -1266,6 +1282,7 @@ export class Admin {
     const { settings, secrets, store, fleet, hub, clients, gateway, auth } = this.deps;
     const defaultProvider = settings.get("defaultProvider");
     const agents = this.deps.agents.list();
+    const modelHub = this.deps.modelHub.info();
     const projects = store.projects();
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports, such as its name.
@@ -1383,7 +1400,7 @@ export class Admin {
       setup: {
         provider: Boolean(defaultProvider),
         github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active,
-        agents: agents.some((profile) => profile.inUse),
+        agents: agents.some((profile) => profile.inUse) || modelHub !== null,
       },
       providers: settings.get("providers").map((id) => this.providerInfo(id, problems)),
       defaultProvider,
@@ -1396,6 +1413,7 @@ export class Admin {
         ? fleet.githubRepositories().map((repo) => ({ repo, access: fleet.githubApps.reaches(repo) ? "app" : githubTokenFor(secrets, repo) ? "token" : "none" }))
         : [],
       agents,
+      modelHub,
       env: Object.keys(envVars(secrets)),
       settings: {
         machineName: settings.get("machineName"),

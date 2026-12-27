@@ -1013,6 +1013,8 @@ export interface Overview {
   /** The GitHub repositories VM Bridge holds, once an app is installed. */
   githubAccess: GitHubRepositoryAccess[];
   agents: AgentProfile[];
+  /** The CLIProxyAPI that Claude and Codex on the VMs use in place of their sign-ins. Null when none is connected. */
+  modelHub: { url: string } | null;
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
   env: string[];
   settings: BridgeSettings;

@@ -474,7 +474,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       gateway.close(restarting);
       peers?.close();
       await commands.ended();
-      await Promise.all([tunnel.stop(), capy.stop(), listeners.stop(), dashboard.stop(), bridge.mcpTunnels.close()]);
+      await Promise.all([tunnel.stop(), capy.stop(), listeners.stop(), dashboard.stop(), bridge.vmTunnels.close()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
       if (!restarting) await Promise.all([hub.sleepIdle(15_000), moves.stop(15_000)]);
