@@ -5959,6 +5959,59 @@ describe("sign-in changes", () => {
     expect([files[codexPath], files[wrapper]]).toEqual(["chatgpt", undefined]);
   });
 
+  test("connecting the model hub during a Codex refresh leaves the VM using the hub", async () => {
+    const { fleet, store, secrets, files, signIns, box } = setup();
+    const codexPath = "/workspace/.vmbridge/codex/auth.json";
+    const mcp = new McpServers(secrets);
+    fleet.tunnels = new VmTunnels(fleet, mcp, new McpProxy(mcp), new ModelHub(secrets), store);
+    signIns.codexAuthJson = '{"direct":1}';
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+
+    const writing = gate();
+    const finish = gate();
+    const write = box.files.write;
+    box.files.write = (async (written: Record<string, string>) => {
+      box.files.write = write;
+      writing.release();
+      await finish.promise;
+      return write(written);
+    }) as typeof write;
+    signIns.codexAuthJson = '{"direct":2}';
+    const syncing = fleet.syncCodexAuth();
+    await writing.promise;
+    secrets.set("models.hub", JSON.stringify({ url: "http://hub.example", key: "hub-key" }));
+    const sharing = fleet.shareCredentials();
+    // Let the fake VM finish any writes that didn't wait for the refresh.
+    await Bun.sleep(0);
+    finish.release();
+    await Promise.all([syncing, sharing]);
+    await fleet.shareCredentials(true);
+    expect(JSON.parse(files[codexPath]!).auth_mode).toBe("apikey");
+  });
+
+  test("switching accounts during a Codex refresh keeps the new account on the VM", async () => {
+    const { fleet, agents, files, signIns } = setup();
+    const codexPath = "/workspace/.vmbridge/codex/auth.json";
+    Object.assign(signIns, { codexAuthJson: "a", codexSignIn: "a" });
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+
+    const refreshed = gate();
+    const { vmSecrets } = agents;
+    agents.vmSecrets = async () => {
+      agents.vmSecrets = vmSecrets;
+      await refreshed.promise;
+      return { codexAuthJson: "a renewed", codexSignIn: "a" };
+    };
+    const syncing = fleet.syncCodexAuth();
+    Object.assign(signIns, { codexAuthJson: "b", codexSignIn: "b" });
+    await fleet.shareCredentials();
+    refreshed.release();
+    await syncing;
+    expect(files[codexPath]).toBe("b");
+  });
+
   test("after VM Bridge restarts, an idle VM with older sign-ins restarts T3 before it is used", async () => {
     const { fleet, newFleet, server, signIns } = setup();
     const vm = await fleet.create();

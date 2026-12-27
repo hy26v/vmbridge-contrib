@@ -4316,22 +4316,27 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
    * a refresh here or as another VM woke, or when the last write failed. VMs cannot refresh it themselves.
    */
   async syncCodexAuth() {
+    const awake = [...this.boxes].map(([vmId, box]) => ({ vmId, box, installed: this.installed.get(box) }));
     const saved = await this.agents.vmSecrets();
     await Promise.all(
-      [...this.boxes].map(async ([vmId, box]) => {
-        // One still being prepared gets it there, once VM Bridge has looked at the file it holds.
-        const vm = this.store.vm(vmId);
-        const codexAuthJson = vm && this.signInsOf(vm, saved).codexAuthJson;
-        if (!codexAuthJson || !this.prepared.has(vmId) || this.codexGiven.get(box) === codexAuthJson) return;
-        // One that has yet to get the current sign-ins gets this with them: its Codex may still go to a key's address.
-        if (this.installed.get(box) !== this.latest.get(this.credentialsKind(vm))) return;
-        try {
-          await writeCodexAuth(box, codexAuthJson);
+      awake.map(({ vmId, box, installed }) =>
+        this.exclusive(vmId, async () => {
+          if (this.boxes.get(vmId) !== box || !this.prepared.has(vmId)) return;
+          // A switch during the refresh may already have given this VM a different account.
+          if (!installed || this.installed.get(box) !== installed) return;
+          const vm = this.store.vm(vmId);
+          if (!vm || installed !== this.latest.get(this.credentialsKind(vm))) return;
+          const { codexAuthJson } = this.signInsOf(vm, saved);
+          if (!codexAuthJson || this.codexGiven.get(box) === codexAuthJson) return;
+          this.writing.add(box);
+          try {
+            await writeCodexAuth(box, codexAuthJson);
+          } finally {
+            this.writing.delete(box);
+          }
           this.codexGiven.set(box, codexAuthJson);
-        } catch (error) {
-          this.failed("write Codex sign-in", error, { vmId });
-        }
-      }),
+        }).catch((error: unknown) => this.failed("write Codex sign-in", error, { vmId })),
+      ),
     );
   }
 

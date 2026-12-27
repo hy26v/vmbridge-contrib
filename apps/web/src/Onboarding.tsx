@@ -14,6 +14,7 @@ import { AgentLogo, Logo, ProviderLogo } from "./brand.tsx";
 import { agentNames, AgentSection, githubTokenHint, GitHubTokenRisks, githubTokenUrl, Providers, ProviderStatus, signedInAgents } from "./Accounts.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { PairingLinks } from "./Devices.tsx";
+import { ModelHub } from "./ModelHub.tsx";
 import { shake } from "./motion.tsx";
 
 const steps = [
@@ -368,9 +369,12 @@ function AgentsStep({ overview, back, onNext }: { overview: Overview; back: Reac
         </>
       }
     >
+      <div className="rounded-xl border p-4 sm:p-5">
+        <ModelHub overview={overview} />
+      </div>
       {(["claude", "codex"] as const).map((agent) => (
         <div key={agent} className="rounded-xl border p-4 sm:p-5">
-          <AgentSection agent={agent} profiles={overview.agents.filter((profile) => profile.agent === agent)} collapsed />
+          <AgentSection agent={agent} profiles={overview.agents.filter((profile) => profile.agent === agent)} collapsed replaced={overview.modelHub !== null} />
         </div>
       ))}
     </StepFrame>
