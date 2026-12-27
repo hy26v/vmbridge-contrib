@@ -460,7 +460,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Runs once a VM's backend is connected, before anyone else can use it. */
   onConnect: (vmId: string, backend: Backend) => Promise<void> = async () => {};
   /** The MCP servers and models a VM's agents reach through VM Bridge (see vm-tunnels.ts). The bridge sets it. */
-  tunnels: Pick<VmTunnels, "entries" | "modelSecrets" | "connect"> = { entries: () => [], modelSecrets: () => undefined, connect: async () => {} };
+  tunnels: Pick<VmTunnels, "entries" | "modelSecrets" | "modelsReady" | "connect"> = {
+    entries: () => [],
+    modelSecrets: () => undefined,
+    modelsReady: () => false,
+    connect: async () => {},
+  };
 
   /** Providers connected by signing in (see `ProviderDefinition.signIn`). */
   signIns: Partial<Record<ProviderId, SignIn & { connection(): string | null }>> = {};

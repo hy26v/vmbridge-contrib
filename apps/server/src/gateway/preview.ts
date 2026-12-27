@@ -125,13 +125,19 @@ const pausedPingMs = 30_000;
 /** A server may close with 1000 or a code from the application range. Others, such as 1006, end as 1011, which T3 clients retry. */
 const sendable = (code: number) => code === 1000 || (code >= 3000 && code <= 4999);
 
+type BeforeSend = (data: Parameters<Viewer["received"]>[0]) => boolean;
+
 /**
  * Relays one T3 client's socket to a T3 server's on a VM, both ways and as it was sent, with the VM's close codes kept
  * so the client still tells a closed tab from a dropped link. What the client sends before `attach` gives the VM's side
  * is held. Nothing the VM sends can come before the client's socket opens: Bun and Workers open it during the upgrade.
  * A client too slow for what the VM sends misses some of it, which is fine for frames. With `whole`, the VM waits for it.
  */
-function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?: () => void, whole = false) {
+function relay(
+  ended: () => void,
+  open?: () => Promise<WebSocket | null>,
+  { input, beforeSend, whole }: { input?: () => void; beforeSend?: BeforeSend; whole?: boolean } = {},
+) {
   let client: ViewerSocket | undefined;
   let vm: WebSocket | undefined;
   /** What the client sent before the VM's side was attached. */
@@ -176,11 +182,18 @@ function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?
     else socket.addEventListener("message", receive);
     socket.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
     socket.addEventListener("error", () => end(1011, "Ended"));
-    viewer.received = (data) => {
+    const send: Viewer["received"] = (data) => {
+      if (beforeSend && !beforeSend(data)) return end(1011, "Unavailable");
       socket.send(data);
+    };
+    viewer.received = (data) => {
+      send(data);
       input?.();
     };
-    for (const data of early) socket.send(data);
+    for (const data of early) {
+      send(data);
+      if (done) break;
+    }
     early.length = 0;
   };
 
@@ -217,8 +230,8 @@ function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?
  * A preview tab's stream: JPEG frames and JSON messages from the T3 server on the tab's VM. `open` opens the VM's
  * side once the client's is open, or gives null when the VM is not awake, which means its tabs are gone.
  */
-export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void, input?: () => void) {
-  const { viewer, end } = relay(ended, open, input);
+export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void, input?: () => void, beforeSend?: BeforeSend) {
+  const { viewer, end } = relay(ended, open, { input, beforeSend });
   return { viewer, end };
 }
 
@@ -227,7 +240,7 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
  * already open so a port nothing listens on fails the client's handshake instead of an open socket.
  */
 export function tunnelRelay(vm: WebSocket, ended: () => void) {
-  const { viewer, end, attach } = relay(ended, undefined, undefined, true);
+  const { viewer, end, attach } = relay(ended, undefined, { whole: true });
   attach(vm);
   return { viewer, end };
 }

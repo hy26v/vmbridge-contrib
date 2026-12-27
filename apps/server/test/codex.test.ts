@@ -187,19 +187,66 @@ describe("Codex gateway", () => {
   test("with a model hub, what the app sent waits for T3 too, as the way to the hub opens with it", async () => {
     const { gateway, fleet, calls } = setup();
     const t3 = Promise.withResolvers<void>();
-    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}) }, ensure: () => t3.promise });
+    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}), modelsReady: () => true }, ensure: () => t3.promise });
     const app = open(gateway, session());
-    app.send("prompt");
+    const turn = '{"id":1,"method":"turn/start"}';
+    app.send(turn);
     await Bun.sleep(20);
     expect([app.received, calls.opened]).toEqual([[], 0]);
     t3.resolve();
-    expect(await app.until(1)).toEqual(["prompt"]);
+    expect(await app.until(1)).toEqual([turn]);
+  });
+
+  test("a ready T3 backend cannot carry Codex turns until the model tunnel opens", async () => {
+    const { gateway, fleet, calls } = setup();
+    const backend = {};
+    let ready = false;
+    Object.assign(fleet, {
+      tunnels: { modelSecrets: () => ({}), modelsReady: () => ready },
+      ensure: async () => backend,
+      backend: () => backend,
+    });
+    const turn = '{"id":1,"method":"turn/start"}';
+    const list = '{"id":2,"method":"thread/list"}';
+    const early = open(gateway, session());
+    early.send(turn);
+    expect(await early.closed).toEqual([1011, "Unavailable"]);
+    expect(early.received).toEqual([]);
+
+    const running = open(gateway, session());
+    running.send(list);
+    expect(await running.until(1)).toEqual([list]);
+    ready = true;
+    running.send(turn);
+    expect(await running.until(2)).toEqual([list, turn]);
+    ready = false;
+    running.send(turn);
+    expect(await running.closed).toEqual([1011, "Unavailable"]);
+    expect(running.received).toEqual([list, turn]);
+
+    const connect = fleet.codexSocket;
+    fleet.codexSocket = async (id) => {
+      const socket = await connect(id);
+      ready = false;
+      return socket;
+    };
+    ready = true;
+    const queued = open(gateway, session());
+    queued.send(turn);
+    expect(await queued.closed).toEqual([1011, "Unavailable"]);
+    expect(queued.received).toEqual([]);
+
+    fleet.codexSocket = () => Promise.reject(new Error("Codex does not run."));
+    const cold = open(gateway, session());
+    cold.send(list);
+    expect(await cold.closed).toEqual([1011, "Unavailable"]);
+    expect(calls.starts).toBe(0);
   });
 
   test("a running Codex still lists threads when T3 fails, but model requests wait for recovery", async () => {
     const { gateway, fleet, calls, store } = setup();
     const down = () => Promise.reject(new Error("T3 did not start."));
-    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}) }, ensure: down });
+    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}), modelsReady: () => false }, ensure: down });
     const list = '{"id":1,"method":"thread/list","params":{}}';
     const turn = '{"id":2,"method":"turn/start","params":{"threadId":"01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10","input":[{"type":"text","text":"Fix the login"}]}}';
     const app = open(gateway, session());
@@ -222,11 +269,11 @@ describe("Codex gateway", () => {
     early.send(turn);
     expect([await early.closed, early.received]).toEqual([[1011, "Unavailable"], []]);
 
-    Object.assign(fleet, { backend: () => ({}) });
+    Object.assign(fleet.tunnels, { modelsReady: () => true });
     app.send(turn);
     expect(await app.until(2)).toEqual([list, turn]);
 
-    Object.assign(fleet, { backend: () => undefined, codexSocket: () => Promise.reject(new Error("Codex does not run.")) });
+    Object.assign(fleet, { codexSocket: () => Promise.reject(new Error("Codex does not run.")) });
     const none = open(gateway, session());
     none.send(list);
     expect(await none.closed).toEqual([1011, "Unavailable"]);
@@ -236,7 +283,7 @@ describe("Codex gateway", () => {
   test("an app that left, or whose VM went to sleep, before T3 failed opens nothing", async () => {
     const { gateway, fleet, calls } = setup();
     let failed = Promise.withResolvers<void>();
-    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}) }, ensure: () => failed.promise });
+    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}), modelsReady: () => false }, ensure: () => failed.promise });
     open(gateway, session()).leave();
     await Bun.sleep(20);
     failed.reject(new Error("T3 did not start."));

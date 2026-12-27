@@ -85,17 +85,30 @@ export class CodexGateway implements LaunchAgent {
     // Counts only what the VM sends, as what the app sends may never reach it. Codex answers what it gets.
     const passed = this.traffic.session({ operation: "Codex session", clientId, vmId });
     const leaving = new AbortController();
-    const models = { asked: false, fallback: false };
+    const vm = this.store.vm(vmId);
+    const viaHub = !!(vm && this.fleet.tunnels.modelSecrets(vm));
     const stream = {
       projectId,
       vmId,
       clientId,
       ...previewRelay(
-        () => this.connect(vmId, leaving.signal, models),
+        () => this.connect(vmId, leaving.signal, viaHub),
         () => {
           setTimeout(() => leaving.abort(), this.fleet.leaveMs);
           cancelExpiry?.();
           this.relays.delete(stream);
+        },
+        undefined,
+        (data) => {
+          const frame = requestFrame(data);
+          if (viaHub && typeof frame?.method === "string" && modelMethods.has(frame.method) && !this.fleet.tunnels.modelsReady(vmId)) return false;
+          // A prompt counts as use of the VM. The rest does not, as the app asks for its usage limits every minute.
+          const use = prompt(frame);
+          if (use) {
+            this.fleet.touch(vmId);
+            this.store.touchOpenCodeWorktree(projectId, name, use);
+          }
+          return true;
         },
       ),
     };
@@ -103,6 +116,7 @@ export class CodexGateway implements LaunchAgent {
     this.relays.add(stream);
     const upgraded = relay(request, {
       ...stream.viewer,
+      received: (data) => stream.viewer.received(data),
       opened: (socket) =>
         stream.viewer.opened({
           // Bun answers 0 for a frame it dropped, once 16 MiB wait for a slow connection. The app catches up when it
@@ -113,22 +127,6 @@ export class CodexGateway implements LaunchAgent {
           },
           close: (code, reason) => socket.close(code, reason),
         }),
-      received: (data) => {
-        const frame = requestFrame(data);
-        if (typeof frame?.method === "string" && modelMethods.has(frame.method)) {
-          models.asked = true;
-          if (models.fallback) {
-            if (!this.fleet.backend(vmId)) return stream.end(1011, "Unavailable");
-            models.fallback = false;
-          }
-        }
-        stream.viewer.received(data);
-        // A prompt counts as use of the VM. The rest does not, as the app asks for its usage limits every minute.
-        const use = prompt(frame);
-        if (!use) return;
-        this.fleet.touch(vmId);
-        this.store.touchOpenCodeWorktree(projectId, name, use);
-      },
     });
     if (upgraded !== null) return upgraded;
     stream.end(1011, "");
@@ -136,22 +134,23 @@ export class CodexGateway implements LaunchAgent {
   }
 
   /** A socket to Codex on the VM, waking the VM and starting Codex when it does not answer. */
-  private async connect(vmId: string, leaving: AbortSignal, models: { asked: boolean; fallback: boolean }) {
+  private async connect(vmId: string, leaving: AbortSignal, viaHub: boolean) {
     // The way to the model hub opens only once T3 answers.
-    const vm = this.store.vm(vmId);
-    if (vm && this.fleet.tunnels.modelSecrets(vm)) {
+    if (viaHub) {
       try {
         await this.fleet.ensure(vmId, leaving);
       } catch (error) {
-        models.fallback = true;
-        const socket = leaving.aborted || models.asked ? null : await this.runningSocket(vmId);
+        const socket = leaving.aborted ? null : await this.runningSocket(vmId);
         if (socket) return socket;
         throw error;
       }
     }
     const socket = await this.runningSocket(vmId);
     if (socket) return socket;
-    await this.fleet.machine(vmId, undefined, leaving);
+    if (viaHub) {
+      leaving.throwIfAborted();
+      if (!this.fleet.tunnels.modelsReady(vmId)) throw new Error("The model tunnel is unavailable.");
+    } else await this.fleet.machine(vmId, undefined, leaving);
     await this.fleet.codex(vmId);
     return this.fleet.codexSocket(vmId);
   }

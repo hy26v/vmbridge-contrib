@@ -25,6 +25,7 @@ interface Tunnel {
   backend: Backend;
   lifetime: AbortController;
   models: ModelRoute;
+  openedAt?: number;
 }
 
 const isModelPath = (pathname: string) => pathname.startsWith(`${modelsPath}/`);
@@ -73,6 +74,11 @@ export class VmTunnels {
     if (!token) return undefined;
     const url = `http://127.0.0.1:${tunnelPort(id)}${modelsPath}`;
     return { anthropicAuthToken: token, anthropicBaseUrl: url, codexAuthJson: keyAuthJson(token), codexApiKey: token, codexBaseUrl: `${url}/v1`, ownModelKey: true };
+  }
+
+  modelsReady(vmId: string) {
+    const tunnel = this.open.get(vmId);
+    return tunnel?.openedAt !== undefined && tunnel.models.authorizationHash !== null && tunnel.backend === this.fleet.backend(vmId);
   }
 
   private mcpToken(vmId: string) {
@@ -128,20 +134,20 @@ export class VmTunnels {
       authorizationHash: this.modelAuthorizationHash(vmId),
       budgetFor: (pathname) => isModelPath(pathname) ? budget : undefined,
     };
-    this.open.set(vmId, { backend, lifetime, models });
-    let since = 0;
+    const tunnel: Tunnel = { backend, lifetime, models };
+    this.open.set(vmId, tunnel);
     lifetime.signal.addEventListener("abort", () => {
-      if (this.open.get(vmId)?.lifetime !== lifetime) return;
+      if (this.open.get(vmId) !== tunnel) return;
       this.open.delete(vmId);
       this.proxy.end({ vmId });
       // The connection can drop on its own while the VM stays awake.
-      const next = since && Date.now() - since > 60_000 ? 0 : tries + 1;
+      const next = tunnel.openedAt !== undefined && Date.now() - tunnel.openedAt > 60_000 ? 0 : tries + 1;
       const timer = setTimeout(() => this.reconnect(vmId, next), Math.min(1_000 * 2 ** next, 300_000));
       timer.unref?.();
       this.timers.set(vmId, timer);
     }, { once: true });
     const opening = this.listen(vmId, backend, box, lifetime, models).then(
-      () => void (since = Date.now()),
+      () => void (tunnel.openedAt = Date.now()),
       () => lifetime.abort(),
     );
     await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, openMs))]);

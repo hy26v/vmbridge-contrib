@@ -468,6 +468,38 @@ const reverse = async (_sandboxId: string, port: number, local: number) => {
   return () => void forward.close();
 };
 
+test("the model tunnel becomes ready only when the VM port opens on the current backend", async () => {
+  using upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
+  using t = setup("http://127.0.0.1:1");
+  const { fleet, store } = t.hub;
+  const secrets = new Secrets(store.db, testEncryption);
+  const servers = new McpServers(secrets);
+  const models = new ModelHub(secrets);
+  const tunnels = new VmTunnels(fleet, servers, new McpProxy(servers), models, store);
+  const id = "daytona";
+  const backend = fleet.backend(id)!;
+  const box = fleet.box(id)!;
+  let port = Promise.withResolvers<() => void>();
+  Object.assign(fleet, { driver: () => ({ reverse: () => port.promise }) });
+  try {
+    await models.connect(upstream.url.origin, "test");
+    const failed = tunnels.connect(id, backend, box);
+    port.reject(new Error("Cannot forward the port."));
+    await failed;
+    expect(tunnels.modelsReady(id)).toBeFalse();
+    port = Promise.withResolvers();
+    const retry = tunnels.connect(id, backend, box);
+    expect(tunnels.modelsReady(id)).toBeFalse();
+    port.resolve(() => {});
+    await retry;
+    expect(tunnels.modelsReady(id)).toBeTrue();
+    Object.assign(fleet, { backend: () => undefined });
+    expect(tunnels.modelsReady(id)).toBeFalse();
+  } finally {
+    await tunnels.close();
+  }
+});
+
 /** The daytona VM with an MCP server, which keeps its tunnel open, and `address` as its model hub. */
 async function modelVm(transport: string, address: string) {
   const t = setup("http://127.0.0.1:1");
@@ -545,6 +577,7 @@ test.each(["T3", "SSH"])("Claude and Codex on a VM reach the model hub over %s, 
     const sent = { "anthropic-version": "2023-06-01", "anthropic-beta": "one,two", "session-id": "s1", "x-stainless-lang": "js" };
     const answer = await post("/v1/messages?beta=true", sent);
     expect([answer.status, answer.headers.get("content-type"), answer.headers.get("request-id")]).toEqual([200, "text/event-stream", "r1"]);
+    expect(tunnels.modelsReady("daytona")).toBeTrue();
     // The first part is here while the hub still holds the second back.
     const reader = answer.body!.getReader();
     const read = async () => new TextDecoder().decode((await reader.read()).value);
@@ -580,6 +613,7 @@ test.each(["T3", "SSH"])("Claude and Codex on a VM reach the model hub over %s, 
 
     // Either of the two keeps the one port open.
     models.disconnect();
+    expect(tunnels.modelsReady("daytona")).toBeFalse();
     expect(vm("daytona")).toBeUndefined();
     await reachable(base!, true);
     servers.remove("work");
