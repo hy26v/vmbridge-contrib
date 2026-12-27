@@ -5,7 +5,7 @@ import { openLoopback } from "./gateway/loopback.ts";
 import { OpenBytes } from "./gateway/peer-channel.ts";
 import type { McpProxy } from "./mcp/proxy.ts";
 import type { McpServers } from "./mcp/servers.ts";
-import type { ModelHub } from "./models/hub.ts";
+import { modelDisconnected, type ModelHub } from "./models/hub.ts";
 import type { Box } from "./providers/types.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Backend } from "./vm/backend.ts";
@@ -56,20 +56,27 @@ export class VmTunnels {
   /** What the agents' settings on a VM name. Other users of a machine reach its loopback too, but not without the token. */
   entries(vmId: string): VmMcpServer[] {
     if (!this.allowed(this.store.vm(vmId)?.own)) return [];
-    const token = this.token("mcp", vmId);
+    const token = this.mcpToken(vmId);
     return this.servers.names().map((name) => ({ name, url: `http://127.0.0.1:${tunnelPort(vmId)}/mcp/${name}`, token }));
   }
 
-  /** How Claude and Codex on a VM reach the model hub, always the same for a VM. Undefined when it does not get the hub. */
+  /** How Claude and Codex reach the hub on an eligible VM. */
   modelSecrets({ id, own }: Pick<VmRow, "id" | "own">): AgentSecrets | undefined {
-    if (!this.models.info() || !this.allowed(own)) return undefined;
-    const token = this.token("models", id);
+    if (!this.allowed(own)) return undefined;
+    const token = this.modelToken(id);
+    if (!token) return undefined;
     const url = `http://127.0.0.1:${tunnelPort(id)}${modelsPath}`;
     return { anthropicAuthToken: token, anthropicBaseUrl: url, codexAuthJson: keyAuthJson(token), codexApiKey: token, codexBaseUrl: `${url}/v1`, ownModelKey: true };
   }
 
-  private token(what: "mcp" | "models", vmId: string) {
-    return this.store.encryption.fingerprint(`${what} ${vmId}`);
+  private mcpToken(vmId: string) {
+    return this.store.encryption.fingerprint(`mcp ${vmId}`);
+  }
+
+  private modelToken(vmId: string) {
+    const connection = this.models.connection();
+    if (connection === undefined) return undefined;
+    return this.store.encryption.fingerprint(connection ? `models ${connection} ${vmId}` : `models ${vmId}`);
   }
 
   /** Whether a VM has anything to reach through its tunnel. */
@@ -127,9 +134,11 @@ export class VmTunnels {
     if (request.headers.has("origin")) return new Response(null, { status: 403 });
     const { pathname } = new URL(request.url);
     const models = isModelPath(pathname);
+    const token = models ? this.modelToken(vmId) : this.mcpToken(vmId);
+    if (token === undefined) return modelDisconnected(410);
     const sent = request.headers.get("authorization") ?? "";
     // Hashed, so comparing tells nothing about how much of it was right.
-    if (hashToken(sent) !== hashToken(`Bearer ${this.token(models ? "models" : "mcp", vmId)}`)) return new Response(null, { status: 403 });
+    if (hashToken(sent) !== hashToken(`Bearer ${token}`)) return models ? modelDisconnected(403) : new Response(null, { status: 403 });
     if (models) return this.models.handle(request);
     const name = /^\/mcp\/([A-Za-z0-9_-]+)$/.exec(pathname)?.[1];
     if (!name) return new Response(null, { status: 404 });

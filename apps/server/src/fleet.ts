@@ -4202,9 +4202,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
   }
 
   /** What VM Bridge gives every VM of this kind. */
-  private async credentials(vm: Pick<VmRow, "id" | "own">): Promise<VmCredentials> {
+  private async credentials(vm: Pick<VmRow, "id" | "own">, refreshCodex = true): Promise<VmCredentials> {
     const limits = this.limits(vm);
-    const signIns = this.signInsOf(vm, await this.agents.vmSecrets());
+    const signIns = this.signInsOf(vm, await this.agents.vmSecrets(refreshCodex));
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const saved = token && account && limits?.github !== false ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
@@ -4316,18 +4316,19 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
    * a refresh here or as another VM woke, or when the last write failed. VMs cannot refresh it themselves.
    */
   async syncCodexAuth() {
-    const awake = [...this.boxes].map(([vmId, box]) => ({ vmId, box, installed: this.installed.get(box) }));
-    const saved = await this.agents.vmSecrets();
+    await this.agents.vmSecrets();
     await Promise.all(
-      awake.map(({ vmId, box, installed }) =>
+      [...this.boxes].map(([vmId, box]) =>
         this.exclusive(vmId, async () => {
           if (this.boxes.get(vmId) !== box || !this.prepared.has(vmId)) return;
-          // A switch during the refresh may already have given this VM a different account.
-          if (!installed || this.installed.get(box) !== installed) return;
           const vm = this.store.vm(vmId);
-          if (!vm || installed !== this.latest.get(this.credentialsKind(vm))) return;
-          const { codexAuthJson } = this.signInsOf(vm, saved);
+          if (!vm) return;
+          // Read the account selected now without repeating the network refresh for each VM.
+          const credentials = await this.credentials(vm, false);
+          const { codexAuthJson } = credentials;
           if (!codexAuthJson || this.codexGiven.get(box) === codexAuthJson) return;
+          // Newer tokens go alone only to a VM that has everything else. Another account comes with the rest of its sign-ins.
+          if (this.installed.get(box) !== credentialsFingerprint(credentials, this.store.encryption)) return;
           this.writing.add(box);
           try {
             await writeCodexAuth(box, codexAuthJson);

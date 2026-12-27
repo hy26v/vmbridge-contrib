@@ -480,12 +480,19 @@ async function modelVm(transport: string, address: string) {
   models.onChange = servers.onChange = () => tunnels.sync();
   servers.add("work", { type: "http", url: `${address}/mcp`, headers: {} });
   await models.connect(address, "hub-key");
-  const { anthropicBaseUrl: base, anthropicAuthToken: token } = tunnels.modelSecrets(store.vm("daytona")!)!;
+  /** The VM's own key for the hub, as its agents have it once they started again. */
+  const token = () => tunnels.modelSecrets(store.vm("daytona")!)!.anthropicAuthToken!;
+  const base = tunnels.modelSecrets(store.vm("daytona")!)!.anthropicBaseUrl;
   await reachable(base!, true);
   const mcp = tunnels.entries("daytona")[0]!;
   return {
-    t, models, base: base!, token: token!,
-    post: (path: string, init: RequestInit = {}) => fetch(base + path, { method: "POST", body: "{}", ...init, headers: { authorization: `Bearer ${token}`, ...init.headers } }),
+    t, models, base: base!, mcpToken: mcp.token,
+    get token() { return token(); },
+    post: (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (!headers.has("authorization")) headers.set("authorization", `Bearer ${token()}`);
+      return fetch(base + path, { method: "POST", body: "{}", ...init, headers });
+    },
     askMcp: (params?: object) => fetch(mcp.url, { method: "POST", headers: { authorization: `Bearer ${mcp.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params }) }),
     async [Symbol.asyncDispose]() {
       await tunnels.close();
@@ -643,6 +650,210 @@ test.each(["T3", "SSH"])("disconnecting the model hub ends its running answers o
   while (cancelled.length < 2) await Bun.sleep(5);
   mcpAnswer.resolve();
   expect(await (await mcp).json()).toMatchObject({ result: { tools: [] } });
+}, 15_000);
+
+test.each(["T3", "SSH"])("an upload on its way over %s as the model hub is disconnected never reaches the next one", async (transport) => {
+  const listen = () => {
+    const bodies: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const body = await request.text();
+        if (!request.url.endsWith("/mcp")) {
+          if (request.method === "POST") bodies.push(body);
+          return Response.json({ data: [] });
+        }
+        return body.includes("tools/list") ? Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } }) : new Response(null, { status: 404 });
+      },
+    });
+    return { bodies, server };
+  };
+  const first = listen();
+  const second = listen();
+  using _first = first.server;
+  using _second = second.server;
+  await using vm = await modelVm(transport, first.server.url.origin);
+  const old = vm.token;
+  const { port, pathname } = new URL(vm.base);
+  const body = JSON.stringify({ prompt: "for the first hub" });
+  let received = "";
+  const upload = connect(Number(port), "127.0.0.1");
+  upload.setEncoding("utf8").on("data", (data: string) => void (received += data)).on("error", () => {});
+  const receives = async (text: string) => {
+    for (let i = 0; i < 400 && !received.includes(text); i++) await Bun.sleep(5);
+    expect(received).toContain(text);
+  };
+  try {
+    upload.write(`POST ${pathname}/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${old}\r\nContent-Length: ${body.length}\r\nExpect: 100-continue\r\n\r\n${body.slice(0, 10)}`);
+    await receives("HTTP/1.1 100 ");
+
+    vm.models.disconnect();
+    // The MCP server keeps the port open, where agents learn what happened.
+    const refused = await vm.post("/v1/messages", { headers: { authorization: `Bearer ${old}` } });
+    expect([refused.status, await refused.json()]).toMatchObject([410, { error: { message: expect.stringContaining("disconnected") } }]);
+    await vm.models.connect(second.server.url.origin, "hub-key");
+    upload.write(body.slice(10));
+    await receives(transport === "T3" ? "HTTP/1.1 403 " : "HTTP/1.1 410 ");
+    const stale = await vm.post("/v1/messages", { headers: { authorization: `Bearer ${old}` } });
+    expect([stale.status, await stale.json()]).toMatchObject([403, { error: { message: expect.stringContaining("Start the agent again") } }]);
+    expect([first.bodies, second.bodies]).toEqual([[], []]);
+
+    expect((await vm.post("/v1/messages", { body: "new" })).status).toBe(200);
+    expect([first.bodies, second.bodies]).toEqual([[], ["new"]]);
+    expect((await vm.askMcp()).status).toBe(200);
+    expect(vm.t.pumps.size).toBe(transport === "T3" ? 1 : 0);
+  } finally {
+    upload.destroy();
+  }
+}, 15_000);
+
+test("a VM's model key survives a restart and a replacement, but expires on disconnect", async () => {
+  using upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
+  using t = setup("http://127.0.0.1:1");
+  const { fleet, store } = t.hub;
+  Object.assign(fleet, { connected: () => [] });
+  /** VM Bridge as it starts on the saved settings. */
+  const start = () => {
+    const secrets = new Secrets(store.db, testEncryption);
+    const servers = new McpServers(secrets);
+    const models = new ModelHub(secrets);
+    const tunnels = new VmTunnels(fleet, servers, new McpProxy(servers), models, store);
+    // Hashed, so a failure prints no key.
+    return { models, key: (id: string) => hashToken(tunnels.modelSecrets(store.vm(id)!)!.anthropicAuthToken!) };
+  };
+  // An existing agent can still use its key if the saved hub predates connection ids.
+  new Secrets(store.db, testEncryption).set("models.hub", JSON.stringify({ url: upstream.url.origin, key: "fixture" }));
+  const { models, key } = start();
+  const original = hashToken(store.encryption.fingerprint("models daytona"));
+  expect(key("daytona")).toBe(original);
+  await models.connect(upstream.url.origin, "replacement");
+  expect(key("daytona")).toBe(original);
+  models.disconnect();
+  await models.connect(upstream.url.origin, "hub-key");
+  const before = key("daytona");
+  expect(before).not.toBe(original);
+  expect(key("superserve")).not.toBe(before);
+  expect(start().key("daytona")).toBe(before);
+  await models.connect(`${upstream.url.origin}/other`, "other-key");
+  expect(key("daytona")).toBe(before);
+  models.disconnect();
+  await models.connect(upstream.url.origin, "hub-key");
+  expect(key("daytona")).not.toBe(before);
+  expect(models.info()).toEqual({ url: upstream.url.origin });
+});
+
+/** A request whose path keeps its dots, which `fetch` would resolve before it sends it. */
+const spelled = (port: string, path: string, token: string, body: string | Buffer) => new Promise<number | undefined>((resolve, reject) => {
+  request({ host: "127.0.0.1", port, path, method: "POST", headers: { authorization: `Bearer ${token}` } }, (response) => resolve(response.resume().statusCode))
+    .on("error", reject)
+    .end(body);
+});
+
+test("model requests and MCP calls each have 64 independent slots over T3", async () => {
+  let held = { models: 0, mcp: 0 };
+  let answer = Promise.withResolvers<void>();
+  let holdMcp = false;
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ data: [] });
+      const { promise } = answer;
+      if (!request.url.endsWith("/mcp")) {
+        held.models++;
+        await promise;
+        return Response.json({});
+      }
+      if (!(await request.text()).includes("tools/list")) return new Response(null, { status: 404 });
+      held.mcp++;
+      if (holdMcp) await promise;
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
+    },
+  });
+  await using vm = await modelVm("T3", upstream.url.origin);
+  const { port } = new URL(vm.base);
+  const list = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const status = (response: Promise<Response>) => response.then(({ status }) => status, () => "dropped");
+  const soon = <T>(answer: Promise<T>) => Promise.race([answer, Bun.sleep(3_000).then(() => "no answer")]);
+  const all = Array<number>(64).fill(200);
+
+  const models = all.map(() => status(vm.post("/v1/messages")));
+  while (held.models < 64) await Bun.sleep(5);
+  expect(await soon(status(vm.askMcp()))).toBe(200);
+  // The path counts as VM Bridge reads it, however it is spelled.
+  expect(await soon(spelled(port, "/models/../mcp/work", vm.mcpToken, list))).toBe(200);
+  expect(await soon(spelled(port, "/mcp/../models/v1/messages", vm.token, "{}"))).toBe(403);
+  expect(await soon(status(vm.post("/v1/messages")))).toBe(403);
+  answer.resolve();
+  expect(await Promise.all(models)).toEqual(all);
+  expect(await soon(status(vm.post("/v1/messages")))).toBe(200);
+
+  answer = Promise.withResolvers();
+  holdMcp = true;
+  held = { models: 0, mcp: 0 };
+  const mcp = all.map(() => status(vm.askMcp()));
+  while (held.mcp < 64) await Bun.sleep(5);
+  expect(await soon(status(vm.askMcp()))).toBe(403);
+  const beside = status(vm.post("/v1/messages"));
+  while (held.models < 1) await Bun.sleep(5);
+  answer.resolve();
+  expect(await Promise.all([beside, ...mcp])).toEqual([200, ...all]);
+  expect(vm.t.pumps.size).toBe(1);
+}, 15_000);
+
+test("a full set of cancelled model requests returns 429 without closing the T3 tunnel", async () => {
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ data: [] });
+      return (await request.text()).includes("tools/list") ? Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } }) : new Response(null, { status: 404 });
+    },
+  });
+  await using vm = await modelVm("T3", upstream.url.origin);
+  const answer = Promise.withResolvers<void>();
+  let held = 0;
+  let left = 0;
+  vm.models.handle = async (request) => {
+    held++;
+    request.signal.addEventListener("abort", () => left++);
+    await answer.promise;
+    return new Response();
+  };
+  const leaving = new AbortController();
+  const all = Array.from({ length: 64 }, () => vm.post("/v1/messages", { signal: leaving.signal }).catch(() => "left"));
+  while (held < 64) await Bun.sleep(5);
+  leaving.abort();
+  await Promise.all(all);
+  while (left < 64) await Bun.sleep(5);
+  const post = () => vm.post("/v1/messages").then(({ status }) => status, () => "dropped");
+  expect(await post()).toBe(429);
+  expect(held).toBe(64);
+  expect((await vm.askMcp()).status).toBe(200);
+  answer.resolve();
+  expect(await post()).toBe(200);
+  expect(vm.t.pumps.size).toBe(1);
+}, 15_000);
+
+test("a linked environment still shares 64 slots across all paths over T3", async () => {
+  let held = 0;
+  const answer = Promise.withResolvers<void>();
+  using local = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname === descriptor) return Response.json({ environmentId: "local" });
+      held++;
+      await answer.promise;
+      return new Response();
+    },
+  });
+  using t = setup("http://127.0.0.1:1", local.port);
+  const { url } = await t.routes.prepare("daytona", "local", "local", "code", "approval-required");
+  t.settings.set("peerRoutes", t.settings.get("peerRoutes").map((route) => ({ ...route, bearerHash: hashToken("Bearer peer") })));
+  const post = (path: string) => fetch(url + path, { method: "POST", headers: { authorization: "Bearer peer" }, body: "{}" }).then(({ status }) => status);
+  const all = Array.from({ length: 64 }, () => post("/mcp"));
+  while (held < 64) await Bun.sleep(5);
+  expect([await post("/mcp"), await post("/models/v1/messages")]).toEqual([403, 403]);
+  answer.resolve();
+  expect(await Promise.all(all)).toEqual(all.map(() => 200));
 }, 15_000);
 
 test("large requests from a VM wait for each other on a slow connection, and never end its tunnel", async () => {
@@ -807,13 +1018,7 @@ test.each(["T3", "SSH"])("over %s only normalized model paths count toward the b
   await Promise.race([five.promise, ...mcp]);
   const models = [1, 2, 3, 4].map(() => vm.post("/v1/messages", { body: new Uint8Array(size) }).then(({ status }) => status));
   await Promise.race([four.promise, ...models]);
-  // `fetch` would resolve the dots before it sends the path.
-  const { port } = new URL(vm.base);
-  const refused = new Promise<number | undefined>((resolve, reject) => {
-    request({ host: "127.0.0.1", port, path: "/mcp/../models/v1/messages", method: "POST", headers: { authorization: `Bearer ${vm.token}` } }, (response) => resolve(response.resume().statusCode))
-      .on("error", reject)
-      .end(Buffer.alloc(size));
-  });
+  const refused = spelled(new URL(vm.base).port, "/mcp/../models/v1/messages", vm.token, Buffer.alloc(size));
   const fifth = await Promise.race([refused, Bun.sleep(5_000)]);
   answer.resolve();
   expect(await Promise.all(mcp)).toEqual([200, 200, 200, 200, 200]);

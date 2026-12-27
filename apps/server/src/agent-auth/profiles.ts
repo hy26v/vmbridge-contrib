@@ -289,8 +289,9 @@ export class AgentAuth {
     this.onChange();
   }
 
-  /** The sign-ins every VM gets. Refreshes Codex first when it is close to expiring. */
-  async vmSecrets(): Promise<AgentSecrets> {
+  /** Read the selected profiles and their files together, as the selection can change during a refresh. */
+  async vmSecrets(refresh = true): Promise<AgentSecrets> {
+    if (refresh && this.codexDue()) await this.refreshCodex();
     const inUse = this.settings.get("agentProfiles");
     const secrets: AgentSecrets = {};
     const claude = inUse.claude ? this.find(inUse.claude) : undefined;
@@ -308,11 +309,10 @@ export class AgentAuth {
       if (codexKey.baseUrl) secrets.codexBaseUrl = codexKey.baseUrl;
       return secrets;
     }
-    const codex = await this.refreshCodex();
-    const signedIn = this.codexInUse()?.profile;
-    if (codex && signedIn) {
-      secrets.codexAuthJson = codex;
-      secrets.codexSignIn = codexSignIn(signedIn);
+    const codex = this.codexInUse();
+    if (codex) {
+      secrets.codexAuthJson = vmCodexAuth(codex.file);
+      secrets.codexSignIn = codexSignIn(codex.profile);
     }
     return secrets;
   }
@@ -323,23 +323,20 @@ export class AgentAuth {
     return Boolean(current && !current.profile.error && this.due(current.file));
   }
 
-  /** The auth.json VMs should have, after refreshing the Codex sign-in in use when it is due. */
-  private refreshCodex(): Promise<string | undefined> {
+  /** Another caller may have refreshed the sign-in while this one waited in the queue. */
+  private refreshCodex(): Promise<void> {
     const run = async () => {
       const current = this.codexInUse();
-      if (!current) return undefined;
-      if (current.profile.error || !this.due(current.file)) return vmCodexAuth(current.file);
+      if (!current || current.profile.error || !this.due(current.file)) return;
       try {
         const fresh = await refreshCodexAuth(current.file);
         this.writeCodex(current.profile.id, fresh);
-        return vmCodexAuth(fresh);
       } catch (error) {
         if (error instanceof SignInExpired) {
           this.save({ ...current.profile, error: error.message });
           this.onChange();
         }
         // A failed refresh leaves the current tokens, which still work until they expire.
-        return vmCodexAuth(current.file);
       }
     };
     const next = this.codexQueue.then(run, run);

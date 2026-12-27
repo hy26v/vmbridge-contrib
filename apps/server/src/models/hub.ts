@@ -6,6 +6,8 @@ import { hopByHop, modelError, modelTooLarge, modelsPath, peerRequestBytes } fro
 interface SavedHub {
   url: string;
   key: string;
+  /** See `ModelHub.connection`. */
+  connection?: string;
 }
 
 const secretName = "models.hub";
@@ -34,6 +36,7 @@ function withoutKey(text: string, key: string) {
 
 const disconnected = "CLIProxyAPI was disconnected from VM Bridge. Start the agent again.";
 const refuse = (status: number, message: string) => Response.json(modelError(message), { status });
+export const modelDisconnected = (status: 403 | 410) => refuse(status, disconnected);
 
 /**
  * One CLIProxyAPI that Claude and Codex on the VMs use in place of a sign-in for each. VM Bridge makes the requests, so
@@ -59,6 +62,13 @@ export class ModelHub {
     return saved ? { url: saved.url } : null;
   }
 
+  /** Replacing a hub keeps its connection. Disconnecting invalidates even requests still uploading on a VM. */
+  connection() {
+    const saved = this.saved();
+    // Older connections used the VM id alone. Keep those agents working until the first disconnect.
+    return saved && (saved.connection ?? "");
+  }
+
   /** Checks the address and key by listing the models, then saves them in place of any before. */
   async connect(address: string, key: string) {
     const change = ++this.changes;
@@ -70,7 +80,7 @@ export class ModelHub {
     const list = response.status === 200 ? ((await response.json().catch(() => null)) as { data?: unknown } | null) : null;
     if (!Array.isArray(list?.data)) throw new InvalidSignIn(`${parsed.host} did not answer with a list of models.`);
     if (change !== this.changes) throw new InvalidSignIn("CLIProxyAPI was connected or disconnected again meanwhile, so this address was not saved.");
-    this.secrets.set(secretName, JSON.stringify({ url, key } satisfies SavedHub));
+    this.secrets.set(secretName, JSON.stringify({ url, key, connection: this.connection() ?? crypto.randomUUID() } satisfies SavedHub));
     this.onChange();
   }
 
@@ -91,7 +101,7 @@ export class ModelHub {
     const path = pathname.slice(modelsPath.length);
     if (!pathname.startsWith(modelsPath) || !allowed.has(`${request.method} ${path}`)) return refuse(404, "VM Bridge does not pass this request on to CLIProxyAPI.");
     const hub = this.saved();
-    if (!hub) return refuse(410, disconnected);
+    if (!hub) return modelDisconnected(410);
     const { signal } = this.connected;
     if (Number(request.headers.get("content-length")) > peerRequestBytes) return refuse(413, modelTooLarge);
     const chunks: Uint8Array[] = [];
@@ -105,7 +115,7 @@ export class ModelHub {
         },
       }), { signal });
     } catch (error) {
-      if (signal.aborted) return refuse(410, disconnected);
+      if (signal.aborted) return modelDisconnected(410);
       if (size > peerRequestBytes) return refuse(413, modelTooLarge);
       throw error;
     }
@@ -122,7 +132,7 @@ export class ModelHub {
       // It can name the key it got.
       if (response.status >= 400) error = withoutKey(await response.text(), hub.key);
     } catch {
-      if (signal.aborted) return refuse(410, disconnected);
+      if (signal.aborted) return modelDisconnected(410);
       return refuse(502, "VM Bridge could not reach CLIProxyAPI. Check that it runs.");
     }
     if (response.status >= 300 && response.status < 400) {

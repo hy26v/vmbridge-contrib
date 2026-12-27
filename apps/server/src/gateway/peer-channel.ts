@@ -3,7 +3,7 @@ import { maxUploadBytes } from "./attachments.ts";
 import { previewTunnelPath } from "./preview.ts";
 import type { Box } from "../providers/types.ts";
 import type { Backend } from "../vm/backend.ts";
-import { bundleChunkBytes, bundleType, isBundleUpload, peerProgram, peerRequestBytes } from "../vm/peer-agent.ts";
+import { bundleChunkBytes, bundleType, isBundleUpload, maxOpenRequests, peerProgram, peerRequestBytes } from "../vm/peer-agent.ts";
 import { runProgram } from "../vm/runtime.ts";
 
 interface Reply {
@@ -57,7 +57,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   const proof = newToken();
   const { signal } = lifetime;
   const source = "port" in endpoint ? endpoint : undefined;
-  const program = peerProgram(secret, proof, source?.port ?? 0, "environmentId" in endpoint ? endpoint.environmentId : "");
+  const program = peerProgram(secret, proof, source?.port ?? 0, "environmentId" in endpoint ? endpoint.environmentId : "", source?.budgetFor !== undefined);
   const port = Number(await runProgram(box, program, "Starting a private channel", 15_000).catch(() => ""));
   if (signal.aborted || !Number.isInteger(port) || port < 1 || port > 65535) throw unavailable();
   const socket = await backend.media(previewTunnelPath, new URLSearchParams({ port: String(port) })).catch(() => { throw unavailable(); });
@@ -68,6 +68,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<void>();
   const requests = new Map<number, AbortController>();
+  const modelRequests = new Map<number, AbortController>();
   const uploads = new Map<number, (chunk?: string) => void>();
   const replies = new Map<number, (message: Reply) => void>();
   let next = 0;
@@ -93,19 +94,23 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
     ready.reject(unavailable());
     socket.close();
     for (const request of requests.values()) request.abort();
+    for (const request of modelRequests.values()) request.abort();
     for (const [id, reply] of replies) reply({ id, failed: true });
   }, { once: true });
   socket.addEventListener("close", close);
   socket.addEventListener("error", close);
 
   async function receive({ id, path, method, headers, body, cancel, upload, chunk, end }: Message) {
-    if (cancel) return requests.get(id)?.abort();
+    if (cancel) return (requests.get(id) ?? modelRequests.get(id))?.abort();
     if (chunk !== undefined || end) return uploads.get(id)?.(chunk);
-    if (!source || requests.has(id) || requests.size >= 64 || !path.startsWith("/")) return close();
-    const controller = new AbortController();
-    requests.set(id, controller);
+    if (!source || requests.has(id) || modelRequests.has(id) || !path.startsWith("/")) return close();
     const url = "http://127.0.0.1:" + source.port + path;
-    let open: OpenBytes | undefined;
+    const budget = source.budgetFor?.(new URL(url).pathname);
+    const pending = budget ? modelRequests : requests;
+    // The VM can reuse a slot before a cancelled request has finished here.
+    if (pending.size >= maxOpenRequests) return source.budgetFor ? send({ id, status: 429, end: true }) : close();
+    const controller = new AbortController();
+    pending.set(id, controller);
     let size = 0;
     try {
       let payload;
@@ -130,8 +135,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
       } else if (method === "POST") {
         const bytes = Buffer.byteLength(body, "base64");
         if (bytes > peerRequestBytes) return send({ id, status: 413, end: true });
-        open = source.budgetFor?.(new URL(url).pathname);
-        if (open && !open.take(bytes)) return send({ id, status: 429, end: true });
+        if (budget && !budget.take(bytes)) return send({ id, status: 429, end: true });
         size = bytes;
         payload = Buffer.from(body, "base64");
       }
@@ -146,9 +150,9 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
     } catch {
       send({ id, failed: true });
     } finally {
-      open?.release(size);
+      budget?.release(size);
       uploads.delete(id);
-      requests.delete(id);
+      pending.delete(id);
     }
   }
 
@@ -181,7 +185,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   send({ secret });
   await ready.promise;
   return async (path, method, headers, body, abort) => {
-    if (source || signal.aborted || abort.aborted || replies.size >= 64) throw unavailable();
+    if (source || signal.aborted || abort.aborted || replies.size >= maxOpenRequests) throw unavailable();
     const upload = isBundleUpload(method, path, headers);
     const size = typeof body === "string" ? Buffer.byteLength(body) : body?.byteLength ?? 0;
     if (size > (upload ? maxUploadBytes : peerRequestBytes)) return new Response(null, { status: 413 });

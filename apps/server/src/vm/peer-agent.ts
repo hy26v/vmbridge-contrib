@@ -3,6 +3,8 @@ import { quote, root, t3Port } from "./runtime.ts";
 
 export const bundleUpload = /^\/api\/attachments\/upload\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/;
 export const peerRequestBytes = 16 * 1024 * 1024;
+/** Each link has this limit. On the shared VM tunnel, model requests and MCP calls each get their own limit. */
+export const maxOpenRequests = 64;
 export const bundleChunkBytes = 1024 * 1024;
 export const bundleType = "application/x-git-bundle";
 
@@ -35,11 +37,12 @@ const fs = require("node:fs");
 const net = require("node:net");
 const http = require("node:http");
 const { once } = require("node:events");
-const { secret, proof, port, environmentId } = JSON.parse(fs.readFileSync(0, "utf8"));
+const { secret, proof, port, environmentId, separateModels } = JSON.parse(fs.readFileSync(0, "utf8"));
 const host = "127.0.0.1";
 const limit = ${peerRequestBytes};
 const isUpload = (method, path, type) => method === "POST" && ${bundleUpload}.test(path) && type === "${bundleType}";
 const pending = new Map();
+const pendingModels = new Map();
 const exit = () => process.exit(0);
 const startup = setTimeout(exit, 30000);
 let next = 0;
@@ -57,20 +60,22 @@ const server = net.createServer(socket => {
     return socket.write(JSON.stringify(message) + "\n");
   }
   async function receive(req, res) {
-    if (pending.size >= 64 || req.headers.host !== host + ":" + port || req.headers.origin !== undefined ||
+    if (req.headers.host !== host + ":" + port || req.headers.origin !== undefined ||
         !/^\/(?![\/\\])/.test(req.url) || !["GET", "POST", "DELETE"].includes(req.method)) return res.writeHead(403).end();
-    const upload = isUpload(req.method, req.url, req.headers["content-type"]);
     // As VM Bridge will read the path, so no other one gets its headers through.
     const models = new URL(req.url, "http://" + host).pathname.startsWith("${modelsPath}/");
+    const requests = separateModels && models ? pendingModels : pending;
+    if (requests.size >= ${maxOpenRequests}) return res.writeHead(403).end();
+    const upload = isUpload(req.method, req.url, req.headers["content-type"]);
     const max = upload ? ${maxUploadBytes} : limit;
     const tooLarge = () => models ? res.writeHead(413, { "content-type": "application/json" }).end(${JSON.stringify(JSON.stringify(modelError(modelTooLarge)))}) : res.writeHead(413).end();
     if (Number(req.headers["content-length"]) > max) return tooLarge();
     const id = ++next;
-    pending.set(id, res);
+    requests.set(id, res);
     const left = new AbortController();
     res.on("close", () => {
       left.abort();
-      if (pending.delete(id)) send({ id, cancel: true });
+      if (requests.delete(id)) send({ id, cancel: true });
     });
     // Ends with the request, which would keep its body until then.
     const drained = () => once(socket, "drain", { signal: left.signal });
@@ -82,7 +87,7 @@ const server = net.createServer(socket => {
     const chunks = [];
     let size = 0;
     for await (const chunk of req) {
-      if (!pending.has(id)) return;
+      if (!requests.has(id)) return;
       size += chunk.length;
       if (size > max) return tooLarge();
       if (!upload) chunks.push(chunk);
@@ -90,7 +95,7 @@ const server = net.createServer(socket => {
     }
     // One large request at a time on a slow connection: together they would fill the socket, which ends every stream.
     while (!upload && socket.writableLength > limit / 4) await drained();
-    if (pending.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
+    if (requests.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
   }
   async function forward(message) {
     const { id, method, path, body } = message;
@@ -161,7 +166,8 @@ const server = net.createServer(socket => {
       return;
     }
     if (message.ping) return send({ pong: true });
-    const current = pending.get(message.id);
+    const requests = pendingModels.has(message.id) ? pendingModels : pending;
+    const current = requests.get(message.id);
     if (!port) {
       if (message.cancel) current?.abort();
       else if (message.chunk !== undefined) current?.chunk?.(message.chunk);
@@ -177,7 +183,7 @@ const server = net.createServer(socket => {
         current.write(Buffer.from(message.data, "base64"));
       }
       if (message.end) {
-        pending.delete(message.id);
+        requests.delete(message.id);
         current.end();
       }
     }
@@ -198,11 +204,11 @@ server.listen(0, host, () => fs.writeFileSync(process.argv[1], String(server.add
 `;
 
 /** Secrets travel on stdin, never through argv, the process environment or a log. */
-export function peerProgram(secret: string, proof: string, port: number, environmentId: string) {
+export function peerProgram(secret: string, proof: string, port: number, environmentId: string, separateModels = false) {
   return `export PATH="${root}/node/bin:$PATH"
 ready=$(mktemp)
 setsid nohup node -e ${quote(agent)} "$ready" >/dev/null 2>&1 <<'INPUT' &
-${JSON.stringify({ secret, proof, port, environmentId })}
+${JSON.stringify({ secret, proof, port, environmentId, separateModels })}
 INPUT
 for _ in $(seq 50); do [ -s "$ready" ] && break; sleep 0.1; done
 cat "$ready"

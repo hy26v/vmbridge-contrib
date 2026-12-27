@@ -197,6 +197,21 @@ describe("Claude sign-in", () => {
 });
 
 describe("Codex sign-in", () => {
+  test("switching accounts while Codex refreshes gives the VM the selected account's file", async () => {
+    const { auth } = setup();
+    await signInCodex(auth, codexFile("first", "refresh-1", day));
+    await signInCodex(auth, codexFile("second", "refresh-2", 10 * day));
+    const other = auth.list().find((profile) => !profile.inUse)!;
+    fakeFetch(() => {
+      auth.use(other.id);
+      return Response.json(codexFile("first", "renewed", 10 * day).tokens);
+    });
+
+    const saved = await auth.vmSecrets();
+    expect(JSON.parse(saved.codexAuthJson!).tokens.account_id).toBe("second");
+    expect(saved.codexSignIn).toBe((await auth.vmSecrets()).codexSignIn!);
+  });
+
   test("device sign-in saves a Codex auth.json", async () => {
     const { db, auth } = setup();
     await signInCodex(auth, codexFile("acct-1", "refresh-1", 10 * day));
@@ -236,8 +251,11 @@ describe("Codex sign-in", () => {
   test("VMs keep the tokens they have when a refresh fails, still without the refresh token", async () => {
     const { db, auth } = setup();
     await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
-    fakeFetch(() => new Response("{}", { status: 503 }));
+    const calls = fakeFetch(() => new Response("{}", { status: 503 }));
     const { codexAuthJson } = await auth.vmSecrets();
+    // What is saved can be read without trying again.
+    expect((await auth.vmSecrets(false)).codexAuthJson).toBe(codexAuthJson!);
+    expect(calls).toHaveLength(1);
     expect(JSON.parse(codexAuthJson!).tokens.refresh_token).toBe("");
     expect(codexAuthJson).not.toContain("refresh-1");
     expect(bridgeRefreshToken(db)).toBe("refresh-1");

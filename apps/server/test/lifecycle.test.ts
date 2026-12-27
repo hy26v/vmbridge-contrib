@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import type { AgentAuth, AgentSecrets } from "../src/agent-auth/profiles.ts";
+import { codexAuthContext, profileContext, type AgentAuth, type AgentSecrets } from "../src/agent-auth/profiles.ts";
 import { BudgetReached } from "../src/budget.ts";
 import { hashToken } from "../src/auth/tokens.ts";
 import { openBridge } from "../src/bridge.ts";
@@ -143,9 +143,9 @@ function setup(skillRoots?: string[]) {
   const agents = { vmSecrets: async () => ({ ...signIns }), adoptCodex: () => {}, codexDue: () => false } as unknown as AgentAuth;
   const skills = new Skills(db, testEncryption, bunMachine(undefined, () => skillRoots ?? []));
 
-  /** The VM's files, and its T3 server: whether it runs and the env file it started with, as agents inherit it. */
+  /** The VM's files, and its T3 server: whether it runs and the env file and Codex sign-in it started with, as agents inherit them. */
   const files: Record<string, string> = {};
-  const server = { running: false, env: "", starts: 0, restarts: 0, failRestart: false };
+  const server = { running: false, env: "", codexAuth: undefined as string | undefined, starts: 0, restarts: 0, failRestart: false };
   /** The T3 version setup installed last, how often setup ran for a new one, whether installing fails, and the protocol each version speaks. */
   const t3Install = { version: "", installs: 0, fail: false, speaks: (_version: string) => 2 };
   /**
@@ -179,6 +179,7 @@ function setup(skillRoots?: string[]) {
   const startServer = () => {
     server.running = true;
     server.env = files[envPath] ?? "";
+    server.codexAuth = files["/workspace/.vmbridge/codex/auth.json"];
     // As start-t3.sh does.
     files[startedPath] = /^VMBRIDGE_CREDENTIALS=(.*)$/m.exec(server.env)?.[1] ?? "";
     files[startedVersionPath] = t3Install.version;
@@ -3217,11 +3218,11 @@ describe("placing new threads", () => {
     expect(token()).toBeUndefined();
   });
 
-  test("connecting and disconnecting the model hub automatically updates an awake VM and its T3 server", async () => {
+  test("disconnecting the model hub gives an awake VM and its T3 server the saved Claude and Codex sign-ins back", async () => {
     const { t3, db, fleet: fixture, files, server } = setup();
     const { answer } = t3.state;
     t3.state.answer = (tag, payload) => (tag === "server.getConfig" ? { environment: { orchestrationProtocolVersion: 2, environmentId: "e1" } } : answer(tag, payload));
-    const { fleet, hub, modelHub } = openBridge({
+    const { fleet, hub, modelHub, settings, encryption } = openBridge({
       db,
       key: () => ({ key: new Uint8Array(32).fill(7), location: "the test", created: false }),
       passwords: bunPasswords,
@@ -3230,19 +3231,39 @@ describe("placing new threads", () => {
     });
     fleets.push(fleet);
     fleet.driver = fixture.driver;
+    const save = (id: string, profile: object, codexAuth?: object) =>
+      db.run(
+        "INSERT INTO agent_profiles (id, profile, codex_auth) VALUES (?, ?, ?)",
+        id,
+        encryption.seal(JSON.stringify({ id, name: id, detail: null, createdAt: 1, error: null, ...profile }), profileContext(id)),
+        codexAuth ? encryption.seal(JSON.stringify(codexAuth), codexAuthContext(id)) : null,
+      );
+    save("claude", { agent: "claude", method: "setup-token", token: "direct-claude" });
+    const tokens = { id_token: "id", access_token: "direct-codex", refresh_token: "refresh", account_id: "a" };
+    save("codex", { agent: "codex", method: "chatgpt" }, { tokens, last_refresh: new Date().toISOString() });
+    settings.set("agentProfiles", { claude: "claude", codex: "codex" });
     const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: [] }) });
     servers.push(upstream);
     try {
       const { id } = await fleet.create();
       await fleet.ensure(id);
-      const usesHub = (env: string) => env.includes("ANTHROPIC_BASE_URL=");
-      // T3 reads the env file before it reconnects to the bridge.
-      const updated = (enabled: boolean) => fleet.connected().includes(id) && usesHub(files[envPath]!) === enabled && usesHub(server.env) === enabled;
-      expect(updated(false)).toBe(true);
+      /** Which sign-ins Claude and Codex have, in the VM's files and in the T3 server that runs. */
+      const signedIn = () =>
+        [[files[envPath], files["/workspace/.vmbridge/codex/auth.json"]], [server.env, server.codexAuth]].map(([env = "", codex = "{}"]) => {
+          const { auth_mode, tokens } = JSON.parse(codex) as { auth_mode?: string; tokens?: { access_token: string } };
+          return { claude: env.includes("'direct-claude'"), codex: tokens?.access_token === "direct-codex", hub: [env.includes("ANTHROPIC_BASE_URL="), auth_mode === "apikey"] };
+        });
+      const direct = { claude: true, codex: true, hub: [false, false] };
+      const throughHub = { claude: false, codex: false, hub: [true, true] };
+      expect(signedIn()).toEqual([direct, direct]);
+      // T3 reads its files before it reconnects to the bridge.
+      const restarted = (times: number) => server.restarts === times && fleet.connected().includes(id);
       await modelHub.connect(upstream.url.origin, "hub-key");
-      await until(() => updated(true));
+      await until(() => restarted(1));
+      expect(signedIn()).toEqual([throughHub, throughHub]);
       modelHub.disconnect();
-      await until(() => updated(false));
+      await until(() => restarted(2));
+      expect(signedIn()).toEqual([direct, direct]);
     } finally {
       hub.close();
     }
@@ -6010,6 +6031,58 @@ describe("sign-in changes", () => {
     refreshed.release();
     await syncing;
     expect(files[codexPath]).toBe("b");
+  });
+
+  test("a VM still being prepared as a Codex refresh starts gets the renewed sign-in", async () => {
+    const { fleet, agents, files, signIns, box } = setup();
+    const codexPath = "/workspace/.vmbridge/codex/auth.json";
+    Object.assign(signIns, { codexAuthJson: "a", codexSignIn: "a" });
+    const vm = await fleet.create();
+    const preparing = gate();
+    const prepared = gate();
+    const run = box.run;
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (options?.stdin?.includes("setup.sh")) {
+        preparing.release();
+        await prepared.promise;
+      }
+      return run(command, options);
+    }) as typeof run;
+    const waking = fleet.ensure(vm.id);
+    await preparing.promise;
+
+    const refreshed = gate();
+    const { vmSecrets } = agents;
+    agents.vmSecrets = async () => {
+      agents.vmSecrets = vmSecrets;
+      await refreshed.promise;
+      signIns.codexAuthJson = "a renewed";
+      return { ...signIns };
+    };
+    const syncing = fleet.syncCodexAuth();
+    prepared.release();
+    await waking;
+    expect(files[codexPath]).toBe("a");
+    refreshed.release();
+    await syncing;
+    expect(files[codexPath]).toBe("a renewed");
+  });
+
+  test("the Codex sign-in is refreshed once a run, with no VM awake and with several", async () => {
+    const { fleet, agents, signIns } = setup();
+    Object.assign(signIns, { codexAuthJson: "a", codexSignIn: "a" });
+    let refreshes = 0;
+    const { vmSecrets } = agents;
+    agents.vmSecrets = async (refresh = true) => {
+      if (refresh) refreshes++;
+      return vmSecrets();
+    };
+    await fleet.syncCodexAuth();
+    expect(refreshes).toBe(1);
+    for (const { id } of [await fleet.create(), await fleet.create()]) await fleet.ensure(id);
+    refreshes = 0;
+    await fleet.syncCodexAuth();
+    expect(refreshes).toBe(1);
   });
 
   test("after VM Bridge restarts, an idle VM with older sign-ins restarts T3 before it is used", async () => {
