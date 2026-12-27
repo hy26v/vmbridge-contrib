@@ -23,6 +23,7 @@ export const responseHeaders = ["content-type", "mcp-session-id", "mcp-protocol-
 export const modelsPath = "/models";
 /** Headers for one connection only. `upgrade` is another, which the hub answers. */
 export const hopByHop = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding"];
+export const modelsDisconnected = "CLIProxyAPI was disconnected or replaced in VM Bridge. Start the agent again.";
 /** An error in the shape both Claude and Codex show the message of. */
 export const modelError = (message: string) => ({ type: "error", error: { type: "api_error", message } });
 export const modelTooLarge = `VM Bridge passes on at most ${peerRequestBytes / 1024 / 1024} MB in one request. Start a new conversation or attach less.`;
@@ -37,6 +38,7 @@ const agent = String.raw`
 const fs = require("node:fs");
 const net = require("node:net");
 const http = require("node:http");
+const { createHash } = require("node:crypto");
 const { once } = require("node:events");
 const { secret, proof, port, environmentId, separateModels } = JSON.parse(fs.readFileSync(0, "utf8"));
 const host = "127.0.0.1";
@@ -44,6 +46,9 @@ const limit = ${peerRequestBytes};
 const isUpload = (method, path, type) => method === "POST" && ${bundleUpload}.test(path) && type === "${bundleType}";
 const pending = new Map();
 const pendingModels = new Map();
+let modelAuth = null;
+const checkingModel = new Map();
+const cancelModelUploads = new Map();
 let modelBytes = 0;
 const exit = () => process.exit(0);
 const startup = setTimeout(exit, 30000);
@@ -78,6 +83,7 @@ const server = net.createServer(socket => {
     const left = new AbortController();
     res.on("close", () => {
       left.abort();
+      checkingModel.get(id)?.();
       if (requests.delete(id)) send({ id, cancel: true });
     });
     // Ends with the request, which would keep its body until then.
@@ -94,16 +100,35 @@ const server = net.createServer(socket => {
       if (budgeted) modelBytes -= size;
       size = 0;
     };
+    const refuse = (status, body) => {
+      refused = true;
+      cancelModelUploads.delete(id);
+      chunks.length = 0;
+      release();
+      requests.delete(id);
+      res.writeHead(status, body && { "content-type": "application/json" }).end(body);
+    };
     try {
+      if (budgeted) {
+        const hash = createHash("sha256").update(req.headers.authorization ?? "").digest("hex");
+        if (hash !== modelAuth) {
+          await new Promise(resolve => {
+            checkingModel.set(id, resolve);
+            send({ checkModel: id });
+          });
+          checkingModel.delete(id);
+          if (!requests.has(id)) return;
+        }
+        const deny = status => refuse(status, ${JSON.stringify(JSON.stringify(modelError(modelsDisconnected)))});
+        if (hash !== modelAuth) deny(modelAuth === null ? 410 : 403);
+        else cancelModelUploads.set(id, () => deny(403));
+      }
       for await (const chunk of req) {
         // Leaving the loop closes the connection, which can lose the answer while the agent still sends.
         if (refused) continue;
         if (!requests.has(id)) return;
         if (budgeted && modelBytes + chunk.length > ${maxModelBytesPerVm}) {
-          refused = true;
-          chunks.length = 0;
-          release();
-          res.writeHead(429).end();
+          refuse(429);
           continue;
         }
         size += chunk.length;
@@ -117,6 +142,7 @@ const server = net.createServer(socket => {
       while (!upload && socket.writableLength > limit / 4) await drained();
       if (requests.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
     } finally {
+      cancelModelUploads.delete(id);
       release();
     }
   }
@@ -189,6 +215,14 @@ const server = net.createServer(socket => {
       return;
     }
     if (message.ping) return send({ pong: true });
+    if (message.modelAuth !== undefined) {
+      if (modelAuth !== message.modelAuth) {
+        modelAuth = message.modelAuth;
+        for (const cancel of cancelModelUploads.values()) cancel();
+      }
+      checkingModel.get(message.checked)?.();
+      return;
+    }
     const requests = pendingModels.has(message.id) ? pendingModels : pending;
     const current = requests.get(message.id);
     if (!port) {

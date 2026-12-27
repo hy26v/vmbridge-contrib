@@ -2,7 +2,7 @@ import { keyAuthJson, type AgentSecrets } from "./agent-auth/profiles.ts";
 import { hashToken } from "./auth/tokens.ts";
 import type { Fleet } from "./fleet.ts";
 import { openLoopback } from "./gateway/loopback.ts";
-import { OpenBytes } from "./gateway/peer-channel.ts";
+import { OpenBytes, type ModelRoute } from "./gateway/peer-channel.ts";
 import type { McpProxy } from "./mcp/proxy.ts";
 import type { McpServers } from "./mcp/servers.ts";
 import { modelDisconnected, type ModelHub } from "./models/hub.ts";
@@ -21,6 +21,12 @@ const openMs = 10_000;
  */
 export const tunnelPort = (vmId: string) => 21_000 + (parseInt(hashToken(vmId).slice(0, 8), 16) % 1_000);
 
+interface Tunnel {
+  backend: Backend;
+  lifetime: AbortController;
+  models: ModelRoute;
+}
+
 const isModelPath = (pathname: string) => pathname.startsWith(`${modelsPath}/`);
 
 /**
@@ -28,7 +34,7 @@ const isModelPath = (pathname: string) => pathname.startsWith(`${modelsPath}/`);
  * every provider, and when VM Bridge has no address a VM could reach.
  */
 export class VmTunnels {
-  private readonly open = new Map<string, { backend: Backend; lifetime: AbortController }>();
+  private readonly open = new Map<string, Tunnel>();
   /** The next try for a VM whose tunnel did not open or dropped. */
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Model requests can outlive a tunnel, so a reconnect must share the same budget. */
@@ -86,8 +92,23 @@ export class VmTunnels {
 
   /** Opens or closes the tunnels of awake VMs as the first MCP server or the hub is added, and as the last of them goes. */
   sync() {
-    for (const vmId of [...this.open.keys()]) if (!this.needed(vmId)) this.stop(vmId);
+    for (const [vmId, tunnel] of [...this.open]) {
+      if (!this.needed(vmId)) {
+        this.stop(vmId);
+        continue;
+      }
+      const hash = this.modelAuthorizationHash(vmId);
+      if (hash !== tunnel.models.authorizationHash) {
+        tunnel.models.authorizationHash = hash;
+        tunnel.models.onChange?.();
+      }
+    }
     for (const vmId of this.fleet.connected()) this.reconnect(vmId);
+  }
+
+  private modelAuthorizationHash(vmId: string) {
+    const token = this.modelToken(vmId);
+    return token ? hashToken(`Bearer ${token}`) : null;
   }
 
   private reconnect(vmId: string, tries = 0) {
@@ -101,7 +122,13 @@ export class VmTunnels {
     if (this.closed || !this.needed(vmId) || this.open.get(vmId)?.backend === backend) return;
     this.stop(vmId);
     const lifetime = new AbortController();
-    this.open.set(vmId, { backend, lifetime });
+    const budget = this.modelBytes.get(vmId) ?? new OpenBytes();
+    this.modelBytes.set(vmId, budget);
+    const models: ModelRoute = {
+      authorizationHash: this.modelAuthorizationHash(vmId),
+      budgetFor: (pathname) => isModelPath(pathname) ? budget : undefined,
+    };
+    this.open.set(vmId, { backend, lifetime, models });
     let since = 0;
     lifetime.signal.addEventListener("abort", () => {
       if (this.open.get(vmId)?.lifetime !== lifetime) return;
@@ -113,21 +140,18 @@ export class VmTunnels {
       timer.unref?.();
       this.timers.set(vmId, timer);
     }, { once: true });
-    const opening = this.listen(vmId, backend, box, lifetime).then(
+    const opening = this.listen(vmId, backend, box, lifetime, models).then(
       () => void (since = Date.now()),
       () => lifetime.abort(),
     );
     await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, openMs))]);
   }
 
-  private async listen(vmId: string, backend: Backend, box: Box, lifetime: AbortController) {
+  private async listen(vmId: string, backend: Backend, box: Box, lifetime: AbortController, models: ModelRoute) {
     const vm = this.store.vm(vmId);
     const reverse = vm && this.fleet.driver(vm.provider).reverse;
     const host = vm?.sandboxId && reverse ? { sandboxId: vm.sandboxId, reverse } : { box, backend };
-    const budget = this.modelBytes.get(vmId) ?? new OpenBytes();
-    this.modelBytes.set(vmId, budget);
-    await openLoopback(host, tunnelPort(vmId), (request) => this.receive(vmId, request), lifetime,
-      (pathname) => isModelPath(pathname) ? budget : undefined);
+    await openLoopback(host, tunnelPort(vmId), (request) => this.receive(vmId, request), lifetime, models);
   }
 
   private async receive(vmId: string, request: Request) {

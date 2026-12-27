@@ -20,6 +20,7 @@ interface Reply {
 interface Message extends Reply {
   proof?: string;
   pong?: boolean;
+  checkModel?: number;
   path: string;
   method: string;
   body: string;
@@ -30,7 +31,13 @@ interface Message extends Reply {
 
 export type PeerFetch = (path: string, method: string, headers: Headers, body: string | ArrayBuffer | undefined, signal: AbortSignal) => Promise<Response>;
 
-type Endpoint = { port: number; receive(request: Request): Promise<Response>; budgetFor?: BudgetForPath } | { environmentId: string };
+type Endpoint = { port: number; receive(request: Request): Promise<Response>; models?: ModelRoute } | { environmentId: string };
+
+export interface ModelRoute {
+  budgetFor: BudgetForPath;
+  authorizationHash: string | null;
+  onChange?(): void;
+}
 
 export type BudgetForPath = (pathname: string) => OpenBytes | undefined;
 
@@ -62,7 +69,7 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
   const proof = newToken();
   const { signal } = lifetime;
   const source = "port" in endpoint ? endpoint : undefined;
-  const program = peerProgram(secret, proof, source?.port ?? 0, "environmentId" in endpoint ? endpoint.environmentId : "", source?.budgetFor !== undefined);
+  const program = peerProgram(secret, proof, source?.port ?? 0, "environmentId" in endpoint ? endpoint.environmentId : "", source?.models !== undefined);
   const port = Number(await runProgram(box, program, "Starting a private channel", 15_000).catch(() => ""));
   if (signal.aborted || !Number.isInteger(port) || port < 1 || port > 65535) throw unavailable();
   const socket = await backend.media(previewTunnelPath, new URLSearchParams({ port: String(port) })).catch(() => { throw unavailable(); });
@@ -121,10 +128,10 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
     if (chunk !== undefined || end) return uploads.get(id)?.(chunk);
     if (!source || requests.has(id) || modelRequests.has(id) || !path.startsWith("/")) return close();
     const url = "http://127.0.0.1:" + source.port + path;
-    const budget = source.budgetFor?.(new URL(url).pathname);
+    const budget = source.models?.budgetFor(new URL(url).pathname);
     const pending = budget ? modelRequests : requests;
     // The VM can reuse a slot before a cancelled request has finished here.
-    if (pending.size >= maxOpenRequests) return source.budgetFor ? send({ id, status: 429, end: true }) : close();
+    if (pending.size >= maxOpenRequests) return source.models ? send({ id, status: 429, end: true }) : close();
     const controller = new AbortController();
     pending.set(id, controller);
     let size = 0;
@@ -189,6 +196,8 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
           if (message.proof !== proof) return close();
           authenticated = true;
           ready.resolve();
+        } else if (source?.models && typeof message.checkModel === "number") {
+          send({ modelAuth: source.models.authorizationHash, checked: message.checkModel });
         } else if (!message.pong) {
           if (source) void receive(message).catch(close);
           else replies.get(message.id)?.(message);
@@ -198,8 +207,13 @@ export async function peerChannel(box: Box, backend: Backend, endpoint: Endpoint
       close();
     }
   });
+  const models = source?.models;
   send({ secret });
   await ready.promise;
+  if (models) {
+    models.onChange = () => send({ modelAuth: models.authorizationHash });
+    models.onChange();
+  }
   return async (path, method, headers, body, abort) => {
     if (source || signal.aborted || abort.aborted || replies.size >= maxOpenRequests) throw unavailable();
     const upload = isBundleUpload(method, path, headers);

@@ -732,9 +732,9 @@ npm install -g --prefix ~/.local vercel`}</Block>
                 </a>, connect it once under{" "}
                 <strong>Accounts</strong>, <strong>Agent sign-in</strong>, with its base URL and one of its API keys. Claude and Codex on the VMs then
                 use it instead of their own sign-ins, which stay saved for when you disconnect it. VM Bridge passes the requests on, so{" "}
-                <Code>http://localhost:8317</Code> works when both run on one computer, and the API key never goes to a VM. While VM Bridge is
-                off, Claude and Codex on the VMs cannot reach their models. A VM can only list models and send messages, so it cannot reach
-                CLIProxyAPI&apos;s management API. VMs of a repository kept separate or with limited internet do not get it and use the sign-ins.
+                <Code>http://localhost:8317</Code> works when both run on one computer. Use HTTPS unless the address is localhost or a loopback IP.
+                The API key stays on VM Bridge. While VM Bridge is off, Claude and Codex on the VMs cannot reach their models. A VM can only list
+                models and send messages, so it cannot reach CLIProxyAPI&apos;s management API. VMs kept separate or with limited internet use their saved sign-ins.
               </p>
               <p>
                 In Accounts → GitHub, keep a default token and choose <strong>Add</strong> for each repository owner

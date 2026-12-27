@@ -52,6 +52,7 @@ function setup({ awake = true } = {}) {
   const fleet = Object.assign(new EventEmitter(), {
     leaveMs: 5,
     tunnels: { modelSecrets: () => undefined },
+    backend: () => undefined,
     machineReady: () => up,
     machine: async (_id: string, _detail: undefined, signal?: AbortSignal) => void (calls.wakes++, askers.push(signal), (up = true)),
     codex: async () => void calls.starts++,
@@ -193,6 +194,59 @@ describe("Codex gateway", () => {
     expect([app.received, calls.opened]).toEqual([[], 0]);
     t3.resolve();
     expect(await app.until(1)).toEqual(["prompt"]);
+  });
+
+  test("a running Codex still lists threads when T3 fails, but model requests wait for recovery", async () => {
+    const { gateway, fleet, calls, store } = setup();
+    const down = () => Promise.reject(new Error("T3 did not start."));
+    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}) }, ensure: down });
+    const list = '{"id":1,"method":"thread/list","params":{}}';
+    const turn = '{"id":2,"method":"turn/start","params":{"threadId":"01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10","input":[{"type":"text","text":"Fix the login"}]}}';
+    const app = open(gateway, session());
+    app.send(list);
+    expect(await app.until(1)).toEqual([list]);
+    for (const method of ["turn/start", "turn/steer", "review/start", "thread/compact/start"]) {
+      const asking = open(gateway, session());
+      asking.send(list);
+      await asking.until(1);
+      asking.send(turn.replace("turn/start", method));
+      expect([method, await asking.closed, asking.received]).toEqual([method, [1011, "Unavailable"], [list]]);
+    }
+    expect(store.openCodeWorktrees("p1").find((row) => row.name === "ab12cd34")).toMatchObject({ lastPrompt: null });
+    const reordered = open(gateway, session());
+    reordered.send(JSON.stringify({ id: 1, method: "thread/list", params: { method: "turn/start" } }));
+    expect(await reordered.until(1)).toHaveLength(1);
+    reordered.send(JSON.stringify({ id: 2, params: { input: [{ type: "text", text: "x".repeat(300) }] }, method: "turn/start" }));
+    expect(await reordered.closed).toEqual([1011, "Unavailable"]);
+    const early = open(gateway, session());
+    early.send(turn);
+    expect([await early.closed, early.received]).toEqual([[1011, "Unavailable"], []]);
+
+    Object.assign(fleet, { backend: () => ({}) });
+    app.send(turn);
+    expect(await app.until(2)).toEqual([list, turn]);
+
+    Object.assign(fleet, { backend: () => undefined, codexSocket: () => Promise.reject(new Error("Codex does not run.")) });
+    const none = open(gateway, session());
+    none.send(list);
+    expect(await none.closed).toEqual([1011, "Unavailable"]);
+    expect(calls).toMatchObject({ wakes: 0, starts: 0 });
+  });
+
+  test("an app that left, or whose VM went to sleep, before T3 failed opens nothing", async () => {
+    const { gateway, fleet, calls } = setup();
+    let failed = Promise.withResolvers<void>();
+    Object.assign(fleet, { tunnels: { modelSecrets: () => ({}) }, ensure: () => failed.promise });
+    open(gateway, session()).leave();
+    await Bun.sleep(20);
+    failed.reject(new Error("T3 did not start."));
+    await Bun.sleep(5);
+    failed = Promise.withResolvers();
+    const app = open(gateway, session());
+    Object.assign(fleet, { machineReady: () => false });
+    failed.reject(new Error("T3 did not start."));
+    expect(await app.closed).toEqual([1011, "Unavailable"]);
+    expect(calls).toMatchObject({ opened: 0, wakes: 0, starts: 0 });
   });
 
   test("notes a prompt for `resume` and as use of the VM, but not what the app does by itself", async () => {

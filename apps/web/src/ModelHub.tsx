@@ -111,7 +111,7 @@ function ModelHubForm({ action, current, onDone }: { action: ReturnType<typeof u
           <FieldLabel htmlFor="model-hub-url">Base URL</FieldLabel>
           <Input id="model-hub-url" className="h-9" inputMode="url" autoComplete="off" spellCheck={false} placeholder="http://localhost:8317" value={url} onChange={(event) => setUrl(event.target.value)} />
           <FieldDescription>
-            Its address as VM Bridge reaches it, so localhost works when both run on one computer. <a href={cliProxyGuide} target="_blank" rel="noreferrer">Setup guide</a>
+            Enter the address VM Bridge can reach. Use HTTPS unless the address is localhost or a loopback IP. <a href={cliProxyGuide} target="_blank" rel="noreferrer">Setup guide</a>
           </FieldDescription>
         </Field>
         <Field data-invalid={Boolean(action.error)}>

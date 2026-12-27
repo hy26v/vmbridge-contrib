@@ -1,6 +1,6 @@
 import { InvalidSignIn, checkToken, parseBaseUrl } from "../agent-auth/profiles.ts";
 import type { Secrets } from "../settings.ts";
-import { hopByHop, modelError, modelTooLarge, modelsPath, peerRequestBytes } from "../vm/peer-agent.ts";
+import { hopByHop, modelError, modelTooLarge, modelsDisconnected, modelsPath, peerRequestBytes } from "../vm/peer-agent.ts";
 
 /** The user's CLIProxyAPI, by its address without /v1. */
 interface SavedHub {
@@ -18,6 +18,31 @@ const allowed = new Set(["GET /v1/models", "POST /v1/messages", "POST /v1/messag
 /** `fetch` sets the length, and asks for the encodings it can undo. The rest is between the VM and VM Bridge. */
 const ownHeaders = ["host", "cookie", "origin", "authorization", "x-api-key", "content-length", "accept-encoding", "expect"];
 
+/** `URL` has written the host in its usual form. */
+function canSendCredentials({ protocol, hostname }: URL) {
+  return protocol === "https:" || (protocol === "http:" && /^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname));
+}
+
+const maxErrorBytes = 1024 * 1024;
+
+async function readUpTo(body: ReadableStream<Uint8Array> | null, limit: number, signal: AbortSignal) {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    await body?.pipeTo(new WritableStream<Uint8Array>({
+      write(chunk) {
+        size += chunk.length;
+        if (size > limit) throw new Error("Too long.");
+        chunks.push(chunk);
+      },
+    }), { signal });
+  } catch (error) {
+    if (size > limit) return undefined;
+    throw error;
+  }
+  return Buffer.concat(chunks);
+}
+
 /** The headers to pass on: without those for one connection only, which `Connection` can name more of, and `others`. */
 function passedOn(headers: Headers, others: string[]) {
   const named = (headers.get("connection") ?? "").toLowerCase().split(",").map((name) => name.trim());
@@ -34,9 +59,8 @@ function withoutKey(text: string, key: string) {
   return plain.replaceAll(JSON.stringify(key).slice(1, -1), "[hidden]").replaceAll(key, "[hidden]");
 }
 
-const disconnected = "CLIProxyAPI was disconnected or replaced in VM Bridge. Start the agent again.";
 const refuse = (status: number, message: string) => Response.json(modelError(message), { status });
-export const modelDisconnected = (status: 403 | 410) => refuse(status, disconnected);
+export const modelDisconnected = (status: 403 | 410) => refuse(status, modelsDisconnected);
 
 /**
  * One CLIProxyAPI that Claude and Codex on the VMs use in place of a sign-in for each. VM Bridge makes the requests, so
@@ -49,7 +73,10 @@ export class ModelHub {
   /** Ends the requests that run, which a replacement leaves to finish at the hub they went to. */
   private connected = new AbortController();
 
-  constructor(private readonly secrets: Pick<Secrets, "get" | "set">) {}
+  constructor(
+    private readonly secrets: Pick<Secrets, "get" | "set">,
+    private readonly errorTimeoutMs = 10_000,
+  ) {}
 
   private saved(): SavedHub | undefined {
     const saved = this.secrets.get(secretName);
@@ -73,6 +100,7 @@ export class ModelHub {
   async connect(address: string, key: string) {
     const change = ++this.changes;
     const parsed = new URL(parseBaseUrl(address));
+    if (!canSendCredentials(parsed)) throw new InvalidSignIn("Use https:// for CLIProxyAPI unless the address is localhost or a loopback IP.");
     const url = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "").replace(/\/v1$/, "");
     // The relay follows no redirects, so an address that needs one is refused here.
     const response = await checkToken(`${url}/v1/models`, { authorization: `Bearer ${key}` }, parsed.host, `${parsed.host} has no list of models at that address.`, "manual");
@@ -88,7 +116,7 @@ export class ModelHub {
   disconnect() {
     this.changes++;
     this.secrets.set(secretName, null);
-    this.connected.abort(new Error(disconnected));
+    this.connected.abort(new Error(modelsDisconnected));
     this.connected = new AbortController();
     this.onChange();
   }
@@ -103,35 +131,27 @@ export class ModelHub {
     if (!pathname.startsWith(modelsPath) || !allowed.has(`${request.method} ${path}`)) return refuse(404, "VM Bridge does not pass this request on to CLIProxyAPI.");
     const hub = this.saved();
     if (!hub) return modelDisconnected(410);
+    if (!canSendCredentials(new URL(hub.url))) return refuse(403, "Reconnect CLIProxyAPI in VM Bridge using HTTPS or a loopback address.");
     const { signal } = this.connected;
     if (Number(request.headers.get("content-length")) > peerRequestBytes) return refuse(413, modelTooLarge);
-    const chunks: Uint8Array[] = [];
-    let size = 0;
+    let sent: Buffer | undefined;
     try {
-      await request.body?.pipeTo(new WritableStream<Uint8Array>({
-        write(chunk) {
-          size += chunk.length;
-          if (size > peerRequestBytes) throw new Error(modelTooLarge);
-          chunks.push(chunk);
-        },
-      }), { signal });
+      sent = await readUpTo(request.body, peerRequestBytes, signal);
     } catch (error) {
       if (signal.aborted) return modelDisconnected(410);
-      if (size > peerRequestBytes) return refuse(413, modelTooLarge);
       throw error;
     }
-    const body = request.method === "POST" ? Buffer.concat(chunks) : undefined;
+    if (!sent) return refuse(413, modelTooLarge);
+    const body = request.method === "POST" ? sent : undefined;
     const headers = passedOn(request.headers, ownHeaders);
     headers.set("authorization", `Bearer ${hub.key}`);
+    const ended = AbortSignal.any([request.signal, signal]);
     let response: Response;
-    let error: string | undefined;
     try {
       // Bun gives up after 5 minutes without a byte, which a model can take to think.
       response = await fetch(`${hub.url}${path}${search}`, {
-        method: request.method, headers, body, redirect: "manual", signal: AbortSignal.any([request.signal, signal]), timeout: false,
+        method: request.method, headers, body, redirect: "manual", signal: ended, timeout: false,
       });
-      // It can name the key it got.
-      if (response.status >= 400) error = withoutKey(await response.text(), hub.key);
     } catch {
       if (signal.aborted) return modelDisconnected(410);
       return refuse(502, "VM Bridge could not reach CLIProxyAPI. Check that it runs.");
@@ -143,6 +163,12 @@ export class ModelHub {
     // `fetch` has undone the encoding.
     const answer = passedOn(response.headers, ["content-encoding", "content-length"]);
     for (const [name, value] of [...answer]) if (value.includes(hub.key)) answer.delete(name);
-    return new Response(error ?? response.body, { status: response.status, headers: answer });
+    if (response.status < 400) return new Response(response.body, { status: response.status, headers: answer });
+    const error = await readUpTo(response.body, maxErrorBytes, AbortSignal.any([ended, AbortSignal.timeout(this.errorTimeoutMs)])).catch(() => undefined);
+    if (signal.aborted) return modelDisconnected(410);
+    // It can name the key it got, so it goes on only as a whole.
+    if (error) return new Response(withoutKey(error.toString(), hub.key), { status: response.status, headers: answer });
+    answer.set("content-type", "application/json");
+    return new Response(JSON.stringify(modelError("CLIProxyAPI answered with an error that VM Bridge could not read.")), { status: response.status, headers: answer });
   }
 }

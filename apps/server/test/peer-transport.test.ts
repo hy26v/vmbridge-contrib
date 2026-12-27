@@ -20,7 +20,7 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { Backend } from "../src/vm/backend.ts";
-import { descriptor, peerProgram, targetOrigin } from "../src/vm/peer-agent.ts";
+import { descriptor, maxOpenRequests, peerProgram, targetOrigin } from "../src/vm/peer-agent.ts";
 import { VmTunnels } from "../src/vm-tunnels.ts";
 import { testEncryption } from "./key.ts";
 
@@ -1241,3 +1241,118 @@ test("disconnecting the model hub ends uploads that are still on their way over 
     await Promise.all(uploads);
   }
 }, 15_000);
+
+test.each(["disconnected", "replaced"])("model uploads still on a VM as the hub is %s over T3 end at once and count no more", async (change) => {
+  const bodies: number[] = [];
+  let answers!: ReadableStreamDefaultController<Uint8Array>;
+  const mcpAnswer = Promise.withResolvers<void>();
+  let mcpAsked = false;
+  const listen = (first: boolean) => Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ data: [] });
+      const body = await request.text();
+      if (request.url.endsWith("/mcp")) {
+        if (!body.includes("tools/list")) return new Response(null, { status: 404 });
+        mcpAsked = true;
+        await mcpAnswer.promise;
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
+      }
+      if (first) return new Response(new ReadableStream({ start: (controller) => void (answers = controller).enqueue(Buffer.from("first")) }));
+      bodies.push(body.length);
+      return Response.json({});
+    },
+  });
+  using first = listen(true);
+  using second = listen(false);
+  await using vm = await modelVm("T3", first.url.origin);
+  const MiB = 1024 * 1024;
+  const running = (await vm.post("/v1/messages")).body!.getReader();
+  const read = async () => new TextDecoder().decode((await running.read()).value);
+  expect(await read()).toBe("first");
+  const mcp = vm.askMcp();
+  while (!mcpAsked) await Bun.sleep(5);
+
+  const leaving = new AbortController();
+  const old = vm.token;
+  const outcome = (answer: Promise<Response>) => answer.then(({ status }) => status, () => "dropped");
+  const upload = (body: RequestInit["body"]) => outcome(vm.post("/v1/messages", { body, signal: leaving.signal, headers: { authorization: `Bearer ${old}` } }));
+  const settled = (all: Promise<unknown>[]) => Promise.race([Promise.all(all), Bun.sleep(3_000).then(() => "still open")]);
+  const small = () => outcome(vm.post("/v1/messages", { body: new Uint8Array(6 * MiB) }));
+  try {
+    const idle = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(new Uint8Array(1)) });
+    const large = [1, 2, 3, 4].map(() => upload(unending()));
+    const spare = maxOpenRequests - large.length - 2;
+    const reading = [...large, ...Array.from({ length: spare }, () => upload(idle()))];
+    await Bun.sleep(300);
+    expect(await small()).toBe(429);
+
+    for (const pump of vm.t.pumps) pump.cork();
+    if (change === "disconnected") vm.models.disconnect();
+    await vm.models.connect(second.url.origin, "hub-key");
+    let rest!: ReadableStreamDefaultController<Uint8Array>;
+    const next = outcome(vm.post("/v1/messages", { body: new ReadableStream<Uint8Array>({ start: (controller) => void (rest = controller).enqueue(new Uint8Array(MiB)) }) }));
+    await Bun.sleep(100);
+    for (const pump of vm.t.pumps) pump.uncork();
+    expect(await settled(reading)).toEqual(reading.map(() => 403));
+    expect(await settled([upload(idle())])).toEqual([403]);
+    expect(await small()).toBe(200);
+    await vm.models.connect(second.url.origin, "other-key");
+    await Bun.sleep(50);
+    rest.enqueue(new Uint8Array(MiB));
+    rest.close();
+    expect(await next).toBe(200);
+    expect(bodies).toEqual([6 * MiB, 2 * MiB]);
+
+    const again = [1, 2, 3, 4].map(() => outcome(vm.post("/v1/messages", { body: unending(), signal: leaving.signal })));
+    await Bun.sleep(300);
+    expect(await small()).toBe(429);
+    expect(await outcome(vm.post("/v1/messages", { body: new Uint8Array(3 * MiB) }))).toBe(200);
+    leaving.abort();
+    await Promise.all(again);
+
+    if (change === "replaced") {
+      answers.enqueue(Buffer.from("second"));
+      expect(await read()).toBe("second");
+    }
+    mcpAnswer.resolve();
+    expect((await mcp).status).toBe(200);
+    expect(vm.t.pumps.size).toBe(1);
+  } finally {
+    leaving.abort();
+    mcpAnswer.resolve();
+    await running.cancel().catch(() => {});
+  }
+}, 20_000);
+
+test("whole model uploads that wait on a VM for a slow connection end too as the hub is replaced", async () => {
+  const bodies: number[] = [];
+  const listen = (first: boolean) => Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.method === "POST") bodies.push(first ? -1 : (await request.arrayBuffer()).byteLength);
+      return Response.json({ data: [] });
+    },
+  });
+  using first = listen(true);
+  using second = listen(false);
+  await using vm = await modelVm("T3", first.url.origin);
+  bodies.length = 0;
+  const upload = (MiB: number) => vm.post("/v1/messages", { body: new Uint8Array(MiB * 1024 * 1024) }).then(({ status }) => status, () => "dropped");
+  for (const pump of vm.t.pumps) pump.pause();
+  const old = [1, 2, 3, 4].map(() => upload(15));
+  await Bun.sleep(500);
+  await vm.models.connect(second.url.origin, "hub-key");
+  const ended: unknown[] = [];
+  for (const answer of old) void answer.then((status) => ended.push(status));
+  const waitingForDrain = old.length - 1;
+  for (let i = 0; i < 400 && ended.length < waitingForDrain; i++) await Bun.sleep(5);
+  expect(ended).toEqual([403, 403, 403]);
+  const next = [upload(15), upload(15), upload(15), upload(15)];
+  await Bun.sleep(300);
+  for (const pump of vm.t.pumps) pump.resume();
+  expect(await Promise.all(next)).toEqual([200, 200, 200, 200]);
+  expect(await Promise.all(old)).toEqual([403, 403, 403, 403]);
+  expect(bodies).toEqual([1, 2, 3, 4].map(() => 15 * 1024 * 1024));
+  expect(vm.t.pumps.size).toBe(1);
+}, 20_000);

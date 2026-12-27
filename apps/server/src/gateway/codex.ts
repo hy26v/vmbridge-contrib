@@ -16,22 +16,28 @@ export const codexSocketPath = "/api/vmbridge/codex/socket";
 /** A thread's id. It becomes an argument of the app on the user's computer when they open the worktree again. */
 const threadId = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-/** The thread and text of a prompt the app sends, or null for anything else it does. */
-function prompt(data: Parameters<Viewer["received"]>[0]) {
-  const text = typeof data === "string" ? data : new TextDecoder().decode(data);
-  if (!text.slice(0, 200).includes('"turn/start"')) return null;
+const modelMethods = new Set(["turn/start", "turn/steer", "review/start", "thread/compact/start", "thread/goal/set", "thread/realtime/start"]);
+
+interface CodexRequest {
+  method?: unknown;
+  params?: { threadId?: unknown; outputSchema?: unknown; input?: { type?: unknown; text?: unknown }[] };
+}
+
+function requestFrame(data: Parameters<Viewer["received"]>[0]): CodexRequest | null {
   try {
-    const { method, params } = JSON.parse(text) as {
-      method?: unknown;
-      params?: { threadId?: unknown; outputSchema?: unknown; input?: { type?: unknown; text?: unknown }[] };
-    };
-    // The app has Codex name a thread in a turn of its own, which asks for JSON as no prompt does.
-    if (method !== "turn/start" || typeof params?.threadId !== "string" || !threadId.test(params.threadId) || params.outputSchema) return null;
-    const said = params.input?.find((item) => item.type === "text")?.text;
-    return { sessionId: params.threadId, text: typeof said === "string" ? said : null };
+    return JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
   } catch {
     return null;
   }
+}
+
+/** The thread and text of a prompt the app sends, or null for anything else it does. */
+function prompt(request: CodexRequest | null) {
+  const params = request?.params;
+  // The app has Codex name a thread in a turn of its own, which asks for JSON as no prompt does.
+  if (request?.method !== "turn/start" || typeof params?.threadId !== "string" || !threadId.test(params.threadId) || params.outputSchema) return null;
+  const said = Array.isArray(params.input) && params.input.find((item) => item?.type === "text")?.text;
+  return { sessionId: params.threadId, text: typeof said === "string" ? said : null };
 }
 
 export class CodexGateway implements LaunchAgent {
@@ -79,12 +85,13 @@ export class CodexGateway implements LaunchAgent {
     // Counts only what the VM sends, as what the app sends may never reach it. Codex answers what it gets.
     const passed = this.traffic.session({ operation: "Codex session", clientId, vmId });
     const leaving = new AbortController();
+    const models = { asked: false, fallback: false };
     const stream = {
       projectId,
       vmId,
       clientId,
       ...previewRelay(
-        () => this.connect(vmId, leaving.signal),
+        () => this.connect(vmId, leaving.signal, models),
         () => {
           setTimeout(() => leaving.abort(), this.fleet.leaveMs);
           cancelExpiry?.();
@@ -107,9 +114,17 @@ export class CodexGateway implements LaunchAgent {
           close: (code, reason) => socket.close(code, reason),
         }),
       received: (data) => {
+        const frame = requestFrame(data);
+        if (typeof frame?.method === "string" && modelMethods.has(frame.method)) {
+          models.asked = true;
+          if (models.fallback) {
+            if (!this.fleet.backend(vmId)) return stream.end(1011, "Unavailable");
+            models.fallback = false;
+          }
+        }
         stream.viewer.received(data);
         // A prompt counts as use of the VM. The rest does not, as the app asks for its usage limits every minute.
-        const use = prompt(data);
+        const use = prompt(frame);
         if (!use) return;
         this.fleet.touch(vmId);
         this.store.touchOpenCodeWorktree(projectId, name, use);
@@ -121,19 +136,29 @@ export class CodexGateway implements LaunchAgent {
   }
 
   /** A socket to Codex on the VM, waking the VM and starting Codex when it does not answer. */
-  private async connect(vmId: string, leaving: AbortSignal) {
+  private async connect(vmId: string, leaving: AbortSignal, models: { asked: boolean; fallback: boolean }) {
     // The way to the model hub opens only once T3 answers.
     const vm = this.store.vm(vmId);
-    if (vm && this.fleet.tunnels.modelSecrets(vm)) await this.fleet.ensure(vmId, leaving);
-    if (this.fleet.machineReady(vmId)) {
-      const socket = await this.fleet.codexSocket(vmId).catch(() => null);
-      if (socket) {
-        this.fleet.touch(vmId);
-        return socket;
+    if (vm && this.fleet.tunnels.modelSecrets(vm)) {
+      try {
+        await this.fleet.ensure(vmId, leaving);
+      } catch (error) {
+        models.fallback = true;
+        const socket = leaving.aborted || models.asked ? null : await this.runningSocket(vmId);
+        if (socket) return socket;
+        throw error;
       }
     }
+    const socket = await this.runningSocket(vmId);
+    if (socket) return socket;
     await this.fleet.machine(vmId, undefined, leaving);
     await this.fleet.codex(vmId);
     return this.fleet.codexSocket(vmId);
+  }
+
+  private async runningSocket(vmId: string) {
+    const socket = this.fleet.machineReady(vmId) ? await this.fleet.codexSocket(vmId).catch(() => null) : null;
+    if (socket) this.fleet.touch(vmId);
+    return socket;
   }
 }

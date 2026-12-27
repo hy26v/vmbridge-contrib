@@ -356,6 +356,39 @@ describe("Codex sign-in", () => {
     expect(bridgeRefreshToken(db)).toBe("from-vm");
   });
 
+  test("a VM's tokens are dropped when their sign-in was replaced or removed while ChatGPT checked them", async () => {
+    const id = "codex-chatgpt-account";
+    const checking = async (change: (auth: AgentAuth) => unknown) => {
+      const { db, auth } = setup();
+      await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
+      fakeFetch(() => new Response("{}", { status: 401 }));
+      await auth.vmSecrets();
+      expect(auth.list()[0]?.error).toContain("Sign in again");
+      const asked = Promise.withResolvers<void>();
+      const held = Promise.withResolvers<Response>();
+      fakeFetch(() => (asked.resolve(), held.promise));
+      const adopting = auth.adoptCodex(newer("from-vm"), "vm-1");
+      await asked.promise;
+      await change(auth);
+      held.resolve(accounts("acct-1")());
+      return { db, auth, adopted: await adopting };
+    };
+    for (const token of ["new-sign-in", "refresh-1"]) {
+      const { db, auth, adopted } = await checking((auth) => signInCodex(auth, codexFile("acct-1", token, 10 * day)));
+      expect([adopted, bridgeRefreshToken(db)]).toEqual([false, token]);
+      expect(auth.list()).toMatchObject([{ id, error: null, inUse: true }]);
+    }
+    const removed = await checking((auth) => auth.remove(id));
+    expect([removed.adopted, removed.auth.list()]).toEqual([false, []]);
+
+    const deselected = await checking(async (auth) => {
+      await signInCodex(auth, codexFile("acct-2", "other", 10 * day));
+      auth.use(auth.list().find((profile) => profile.id !== id)!.id);
+    });
+    expect([deselected.adopted, bridgeRefreshToken(deselected.db)]).toEqual([true, "from-vm"]);
+    expect(deselected.auth.list().find((profile) => profile.id === id)).toMatchObject({ error: null, inUse: false });
+  });
+
   test("keeps only the sign-in from a VM's file, so a key planted next to real tokens reaches no other VM", async () => {
     const { db, auth } = setup();
     await signInCodex(auth, codexFile("acct-1", "refresh-1", day));

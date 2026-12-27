@@ -7,7 +7,9 @@ import { testEncryption } from "./key.ts";
 
 const key = "hub-key";
 const servers: ReturnType<typeof Bun.serve>[] = [];
+const realFetch = globalThis.fetch;
 afterEach(() => {
+  globalThis.fetch = realFetch;
   for (const server of servers.splice(0)) void server.stop(true);
 });
 
@@ -34,9 +36,19 @@ function fakeHub(answer: (request: Request) => Response = () => Response.json({ 
   return { asked, server, address: server.url.origin };
 }
 
-function modelHub() {
+function modelHub(errorMs?: number) {
   const db = openDatabase(":memory:");
-  return { db, hub: new ModelHub(new Secrets(db, testEncryption)) };
+  const secrets = new Secrets(db, testEncryption);
+  return { db, secrets, hub: new ModelHub(secrets, errorMs) };
+}
+
+function fakeFetch() {
+  const urls: string[] = [];
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    urls.push(String(url));
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+  return urls;
 }
 
 const post = (path: string, headers: Record<string, string> = {}) => new Request(`http://127.0.0.1:21000${path}`, { method: "POST", headers, body: "{}" });
@@ -84,6 +96,30 @@ test("an address or key that does not work is refused, and the hub in use stays"
     expect((refused as Error).message).toContain(reason);
   }
   expect(hub.info()).toEqual({ url: address });
+});
+
+test("plain HTTP is for this computer only, and nothing is sent to another one over it", async () => {
+  const asked = fakeFetch();
+  const { hub, secrets } = modelHub();
+  const remote = ["hub.example.test:8317", "127.server.invalid", "127.0.0.1.example.test", "localhost.example.test", "192.168.1.2:8317", "0.0.0.0:8317", "[::]:8317", "[::ffff:127.0.0.1]:8317"];
+  for (const host of remote) {
+    const refused = await hub.connect(`http://${host}`, key).catch((error: unknown) => error);
+    expect([host, refused]).toEqual([host, expect.any(InvalidSignIn)]);
+    expect((refused as Error).message).toContain("https://");
+  }
+  secrets.set("models.hub", JSON.stringify({ url: "http://hub.example.test:8317", key }));
+  const answer = await hub.handle(post("/models/v1/messages"));
+  expect([answer.status, await answer.json()]).toMatchObject([403, { error: { message: expect.stringContaining("HTTPS") } }]);
+  expect(hub.connection()).toBeDefined();
+  expect(asked).toEqual([]);
+
+  for (const address of ["https://hub.example.test", "https://127.server.invalid", "http://localhost:8317", "http://127.0.0.1:8317", "http://127.1:8317", "http://127.9.8.7", "http://[::1]:8317"]) {
+    asked.length = 0;
+    await hub.connect(address, key);
+    expect((await hub.handle(post("/models/v1/messages"))).status).toBe(200);
+    const { origin } = new URL(address);
+    expect(asked).toEqual([`${origin}/v1/models`, `${origin}/v1/messages`]);
+  }
 });
 
 test("the newest change wins over a check that is still running, which then says so", async () => {
@@ -219,4 +255,73 @@ test("a hub's error does not give its key to the VM in escaped JSON either", asy
     const answer = await hub.handle(post("/models/v1/messages"));
     expect([name, await answer.json()]).toEqual([name, { error: { message: "No access for [hidden]" } }]);
   }
+});
+
+function erring(pull: (stream: ReadableStreamDefaultController<Uint8Array>) => void | Promise<void>, status = 503) {
+  const ended = Promise.withResolvers<string>();
+  const { address } = fakeHub(() => new Response(new ReadableStream({ pull, cancel: () => ended.resolve("cancelled") }), { status, headers: { "content-type": "text/plain", "retry-after": "7" } }));
+  return { address, ended: Promise.race([ended.promise, Bun.sleep(2_000).then(() => "still open")]) };
+}
+const within = <T>(answer: Promise<T>) => Promise.race([answer, Bun.sleep(2_000).then(() => { throw new Error("The hub never answered."); })]);
+
+test("an error too long or too slow to read keeps its status, but none of its text", async () => {
+  const MiB = 1024 * 1024;
+  let sent = 0;
+  const long = erring((stream) => {
+    if (sent >= 64 * MiB) return stream.close();
+    stream.enqueue(Buffer.alloc(MiB / 16, `${key} `));
+    sent += MiB / 16;
+  });
+  let started = false;
+  const slow = erring((stream) => {
+    if (started) return new Promise(() => {});
+    started = true;
+    stream.enqueue(Buffer.from(`No access for ${key.slice(0, 4)}`));
+  });
+  for (const { address, ended } of [long, slow]) {
+    const { hub } = modelHub(address === slow.address ? 50 : undefined);
+    await hub.connect(address, key);
+    const answer = await within(hub.handle(post("/models/v1/messages")));
+    const text = await answer.text();
+    expect([answer.status, answer.headers.get("retry-after"), answer.headers.get("content-type")]).toEqual([503, "7", "application/json"]);
+    expect(text.length).toBeLessThan(500);
+    expect(text).not.toContain(key.slice(0, 4));
+    expect((JSON.parse(text) as { error: { message: string } }).error.message).toContain("CLIProxyAPI");
+    expect(await ended).toBe("cancelled");
+  }
+  expect(sent).toBeLessThan(16 * MiB);
+});
+
+test("a disconnect or an agent that leaves ends an error that is still on its way", async () => {
+  for (const leaves of [false, true]) {
+    const reading = Promise.withResolvers<void>();
+    let started = false;
+    const slow = erring((stream) => {
+      if (started) return reading.resolve(), new Promise(() => {});
+      started = true;
+      stream.enqueue(Buffer.from("Slow"));
+    });
+    const { hub } = modelHub();
+    await hub.connect(slow.address, key);
+    const agent = new AbortController();
+    const answer = hub.handle(new Request(post("/models/v1/messages"), { signal: agent.signal }));
+    await reading.promise;
+    await Bun.sleep(20);
+    if (leaves) agent.abort();
+    else hub.disconnect();
+    const { status } = await within(answer);
+    if (!leaves) expect(status).toBe(410);
+    expect(await slow.ended).toBe("cancelled");
+  }
+});
+
+test("the error timeout does not interrupt a successful stream", async () => {
+  const { address } = erring(async (stream) => {
+    await Bun.sleep(150);
+    stream.enqueue(Buffer.from("late"));
+    stream.close();
+  }, 200);
+  const { hub } = modelHub(50);
+  await hub.connect(address, key);
+  expect(await (await hub.handle(post("/models/v1/messages"))).text()).toBe("late");
 });

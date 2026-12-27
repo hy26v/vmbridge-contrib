@@ -328,16 +328,11 @@ export class AgentAuth {
     const run = async () => {
       const current = this.codexInUse();
       if (!current || current.profile.error || !this.due(current.file)) return;
-      const profileIfSameSignIn = () => {
-        const profile = this.find(current.profile.id);
-        if (profile?.method !== "chatgpt" || codexSignIn(profile) !== codexSignIn(current.profile)) return undefined;
-        return this.codexAuth(profile.id)?.tokens.refresh_token === current.file.tokens.refresh_token ? profile : undefined;
-      };
       try {
         const fresh = await refreshCodexAuth(current.file);
-        if (profileIfSameSignIn()) this.writeCodex(current.profile.id, fresh);
+        if (this.profileIfSameSignIn(current)) this.writeCodex(current.profile.id, fresh);
       } catch (error) {
-        const profile = error instanceof SignInExpired && profileIfSameSignIn();
+        const profile = error instanceof SignInExpired && this.profileIfSameSignIn(current);
         if (profile) {
           this.save({ ...profile, error: error.message });
           this.onChange();
@@ -371,8 +366,10 @@ export class AgentAuth {
         // VM Bridge's own tokens stay as they are.
         return false;
       }
-      this.writeCodex(current.profile.id, theirs);
-      if (current.profile.error) this.save({ ...current.profile, error: null });
+      const profile = this.profileIfSameSignIn(current);
+      if (!profile) return false;
+      this.writeCodex(profile.id, theirs);
+      if (profile.error) this.save({ ...profile, error: null });
       return true;
     };
     const next = this.codexQueue.then(run, run);
@@ -404,6 +401,12 @@ export class AgentAuth {
     if (profile?.method !== "chatgpt") return undefined;
     const file = this.codexAuth(profile.id);
     return file ? { profile, file } : undefined;
+  }
+
+  private profileIfSameSignIn(current: { profile: StoredProfile; file: CodexAuthFile }) {
+    const profile = this.find(current.profile.id);
+    if (profile?.method !== "chatgpt" || codexSignIn(profile) !== codexSignIn(current.profile)) return undefined;
+    return this.codexAuth(profile.id)?.tokens.refresh_token === current.file.tokens.refresh_token ? profile : undefined;
   }
 
   private saveCodex(file: CodexAuthFile, name: string, replaces?: string) {
